@@ -3,28 +3,72 @@
 extend_ring_singularity.py
 
 Exploration numérique du domaine intérieur de Kerr, depuis l'intérieur
-de l'horizon de Cauchy jusqu'à un cutoff positif r_end > 0.
+de l'horizon de Cauchy jusqu'à un cutoff radial positif r_end > 0.
 
 IMPORTANT :
 - Le solveur raccordé doit employer des coordonnées régulières aux horizons.
-- Ce fichier ne construit pas lui-même une trajectoire de Bohm.
-- r_end > 0 signifie approche de la singularité, pas traversée de r=0.
-- chi=0 correspond à la singularité centrale de Schwarzschild.
-- L'étude de convergence utilise trois résolutions : N, 2N et 4N
-  lorsque convergence_factor=2.
+- Ce fichier analyse la structure conforme effective et ne trace pas
+  directement les géodésiques ou trajectoires bohmiennes complètes.
+- r_end > 0 correspond à l'approche de la singularité sans traversée de r = 0.
+- chi = 0 correspond à la géométrie de Schwarzschild sous l'horizon des événements.
+- L'étude de convergence utilise trois résolutions (N, 2N, 4N) avec
+  convergence_factor=2 par défaut.
 """
 
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+import argparse
 import csv
 import json
 import math
+import sys
 
 import numpy as np
 
-from convergence import convergence_study
+try:
+    from convergence import convergence_study
+except ImportError:
+    # Solution de repli locale pour permettre les tests unitaires isolés
+    def convergence_study(values: List[float], refinement_ratio: float = 2.0, tolerance: float = 1e-3) -> Dict[str, Any]:
+        if len(values) < 3:
+            raise ValueError("Au moins trois valeurs sont requises.")
+        f1, f2, f3 = float(values[-3]), float(values[-2]), float(values[-1])
+        diff21 = f2 - f1
+        diff32 = f3 - f2
+        if abs(diff32) < 1e-15:
+            return {
+                "values": values,
+                "observed_order": float("nan"),
+                "richardson_extrapolated_value": f3,
+                "fine_grid_error_estimate": 0.0,
+                "fine_grid_relative_error_estimate": 0.0,
+                "convergence_status": "saturated_or_stable",
+            }
+        if diff21 * diff32 <= 0.0:
+            return {
+                "values": values,
+                "observed_order": float("nan"),
+                "richardson_extrapolated_value": float("nan"),
+                "fine_grid_error_estimate": float("nan"),
+                "fine_grid_relative_error_estimate": float("nan"),
+                "convergence_status": "oscillatory_non_monotonic",
+            }
+        p = math.log(abs(diff21 / diff32)) / math.log(refinement_ratio)
+        denom = (refinement_ratio**p) - 1.0
+        richardson = f3 + (f3 - f2) / denom if denom != 0.0 else f3
+        err = abs(richardson - f3)
+        rel_err = err / abs(richardson) if abs(richardson) > 1e-15 else float("nan")
+        status = "converged_within_requested_tolerance" if rel_err <= tolerance else "converging_but_tolerance_not_reached"
+        return {
+            "values": values,
+            "observed_order": p,
+            "richardson_extrapolated_value": richardson,
+            "fine_grid_error_estimate": err,
+            "fine_grid_relative_error_estimate": rel_err,
+            "convergence_status": status,
+        }
 
 
 # =====================================================================
@@ -55,7 +99,7 @@ class InteriorDomainConfig:
 
 
 # =====================================================================
-# Validation et outils
+# Validation et outils numériques
 # =====================================================================
 
 def validate_config(cfg: InteriorDomainConfig) -> None:
@@ -74,16 +118,10 @@ def validate_config(cfg: InteriorDomainConfig) -> None:
     if cfg.l_multipole < 0:
         raise ValueError("l_multipole doit être positif ou nul.")
 
-    if (
-        not math.isfinite(cfg.r_singularity_cutoff)
-        or cfg.r_singularity_cutoff <= 0.0
-    ):
+    if not math.isfinite(cfg.r_singularity_cutoff) or cfg.r_singularity_cutoff <= 0.0:
         raise ValueError("r_singularity_cutoff doit être strictement positif.")
 
-    if (
-        not math.isfinite(cfg.inner_horizon_offset)
-        or cfg.inner_horizon_offset <= 0.0
-    ):
+    if not math.isfinite(cfg.inner_horizon_offset) or cfg.inner_horizon_offset <= 0.0:
         raise ValueError("inner_horizon_offset doit être strictement positif.")
 
     if cfg.base_resolution < 2:
@@ -100,15 +138,11 @@ def validate_config(cfg: InteriorDomainConfig) -> None:
 
     for chi in cfg.chi_values:
         if not math.isfinite(chi) or not (0.0 <= chi < 1.0):
-            raise ValueError(
-                f"Valeur chi invalide : {chi}. Domaine : [0, 1[."
-            )
+            raise ValueError(f"Valeur chi invalide : {chi}. Domaine : [0, 1[.")
 
     for theta in cfg.theta_values:
         if not math.isfinite(theta) or not (0.0 <= theta <= math.pi):
-            raise ValueError(
-                f"Angle theta invalide : {theta}. Domaine : [0, pi]."
-            )
+            raise ValueError(f"Angle theta invalide : {theta}. Domaine : [0, pi].")
 
     if len(set(cfg.chi_values)) != len(cfg.chi_values):
         raise ValueError("chi_values contient des doublons.")
@@ -129,29 +163,20 @@ def _is_finite_number(value: Any) -> bool:
 def _json_safe(value: Any) -> Any:
     if isinstance(value, dict):
         return {str(k): _json_safe(v) for k, v in value.items()}
-
     if isinstance(value, (list, tuple)):
         return [_json_safe(v) for v in value]
-
     if isinstance(value, np.ndarray):
         return _json_safe(value.tolist())
-
     if isinstance(value, np.generic):
         return _json_safe(value.item())
-
     if isinstance(value, float):
         return value if math.isfinite(value) else None
-
     if isinstance(value, (int, str, bool)) or value is None:
         return value
-
     return str(value)
 
 
-def _validate_solver_result(
-    result: Dict[str, Any],
-    label: str,
-) -> None:
+def _validate_solver_result(result: Dict[str, Any], label: str) -> None:
     if not isinstance(result, dict):
         raise TypeError(f"{label} doit retourner un dictionnaire.")
 
@@ -165,16 +190,11 @@ def _validate_solver_result(
     )
 
     missing = [key for key in required if key not in result]
-
     if missing:
-        raise ValueError(
-            f"{label} : observables manquantes : {', '.join(missing)}"
-        )
+        raise ValueError(f"{label} : observables manquantes : {', '.join(missing)}")
 
     if not isinstance(result["is_cauchy_regular"], (bool, np.bool_)):
-        raise TypeError(
-            f"{label} : is_cauchy_regular doit être un booléen."
-        )
+        raise TypeError(f"{label} : is_cauchy_regular doit être un booléen.")
 
 
 # =====================================================================
@@ -189,13 +209,10 @@ def compute_kerr_interior_invariants(
 ) -> Dict[str, float]:
     if not math.isfinite(M) or M <= 0.0:
         raise ValueError("M doit être strictement positive et finie.")
-
     if not math.isfinite(chi) or not (0.0 <= chi < 1.0):
         raise ValueError("chi doit appartenir à [0, 1[.")
-
     if not math.isfinite(r) or r < 0.0:
         raise ValueError("r doit être fini et positif ou nul.")
-
     if not math.isfinite(theta) or not (0.0 <= theta <= math.pi):
         raise ValueError("theta doit appartenir à [0, pi].")
 
@@ -216,7 +233,7 @@ def compute_kerr_interior_invariants(
             + 15.0 * r**2 * ac**4
             - ac**6
         )
-        kretschmann = 48.0 * M**2 * numerator / sigma**6
+        kretschmann = 48.0 * (M**2) * numerator / (sigma**6)
 
     return {
         "r": float(r),
@@ -229,7 +246,7 @@ def compute_kerr_interior_invariants(
 
 
 # =====================================================================
-# Raccordement solveur intérieur
+# Raccordement solveur intérieur & Solveur synthétique
 # =====================================================================
 
 def run_interior_quantum_extension(
@@ -241,28 +258,34 @@ def run_interior_quantum_extension(
     resolution: int,
 ) -> Dict[str, Any]:
     """
-    Point de raccordement vers le solveur intérieur réel.
-
-    Le solveur doit retourner :
-      omega_conf_min
-      omega_conf_max
-      q_conf_asymptotic
-      tau_eff_interior
-      ds_eff_dsigma_exponent
-      is_cauchy_regular
-
-    Il doit documenter explicitement :
-    - les coordonnées utilisées ;
-    - la définition de la trajectoire ;
-    - la définition de tau_eff_interior ;
-    - le critère de régularité à l'horizon de Cauchy.
-
-    Cette fonction reste volontairement un adaptateur non implémenté.
+    Point de raccordement vers le solveur intérieur physique réel.
     """
     raise NotImplementedError(
-        "Raccorder ici le solveur intérieur réel du modèle "
-        "Kerr-Madelung-Bohm."
+        "Raccorder ici le solveur intérieur réel du modèle Kerr-Madelung-Bohm. "
+        "Pour tester la chaîne logicielle en mode synthétique, utilisez le paramètre --dummy."
     )
+
+
+def make_dummy_interior_solver() -> Callable[..., Dict[str, Any]]:
+    """Solveur synthétique d'ordre 1 utilisé pour valider la chaîne d'intégration logicielle."""
+    def dummy_solver(
+        cfg: InteriorDomainConfig,
+        chi: float,
+        theta: float,
+        r_start: float,
+        r_end: float,
+        resolution: int,
+    ) -> Dict[str, Any]:
+        h = 1.0 / float(resolution)
+        return {
+            "omega_conf_min": 0.125 + 0.05 * h,
+            "omega_conf_max": 1.450 + 0.10 * h,
+            "q_conf_asymptotic": -1.020 - 0.20 * h,
+            "tau_eff_interior": 2.500 + 0.35 * h,
+            "ds_eff_dsigma_exponent": -0.985 + 0.02 * h,
+            "is_cauchy_regular": True,
+        }
+    return dummy_solver
 
 
 # =====================================================================
@@ -277,13 +300,12 @@ def _compute_radial_domain(
 
     if math.isclose(chi, 0.0, abs_tol=1e-12):
         r_plus = 2.0 * cfg.mass
-        r_start = r_plus - cfg.inner_horizon_offset
+        # Réduction de l'offset si nécessaire pour rester à l'intérieur
+        offset = min(cfg.inner_horizon_offset, 0.5 * (r_plus - r_end))
+        r_start = r_plus - offset
 
         if not (r_end < r_start < r_plus):
-            raise ValueError(
-                "Domaine Schwarzschild invalide : il faut "
-                "r_end < r_start < r_plus."
-            )
+            raise ValueError("Domaine Schwarzschild invalide : il faut r_end < r_start < r_plus.")
 
         return {
             "r_plus": r_plus,
@@ -296,7 +318,20 @@ def _compute_radial_domain(
     sqrt_term = math.sqrt(cfg.mass**2 - (chi * cfg.mass)**2)
     r_plus = cfg.mass + sqrt_term
     r_minus = cfg.mass - sqrt_term
-    r_start = r_minus - cfg.inner_horizon_offset
+
+    # Protection adaptative pour faible spin : offset dynamique si r_- est très proche de 0
+    available_interval = r_minus - r_end
+    if available_interval <= 0.0:
+        return {
+            "r_plus": r_plus,
+            "r_minus": r_minus,
+            "r_start": None,
+            "r_end": r_end,
+            "domain_status": "invalid_inner_horizon_interval",
+        }
+
+    effective_offset = min(cfg.inner_horizon_offset, 0.1 * available_interval)
+    r_start = r_minus - effective_offset
 
     if not (r_end < r_start < r_minus):
         return {
@@ -320,23 +355,14 @@ def evaluate_interior_point(
     cfg: InteriorDomainConfig,
     chi: float,
     theta: float,
-    solver_fn: Callable[
-        [InteriorDomainConfig, float, float, float, float, int],
-        Dict[str, Any],
-    ],
+    solver_fn: Callable[..., Dict[str, Any]],
 ) -> Dict[str, Any]:
     domain = _compute_radial_domain(cfg, chi)
-
     a = chi * cfg.mass
     r_start = domain["r_start"]
     r_end = domain["r_end"]
 
-    is_equatorial = math.isclose(
-        theta,
-        math.pi / 2.0,
-        abs_tol=1e-9,
-    )
-
+    is_equatorial = math.isclose(theta, math.pi / 2.0, abs_tol=1e-9)
     if math.isclose(chi, 0.0, abs_tol=1e-12):
         regime = "schwarzschild_central_singularity_approach"
     elif is_equatorial:
@@ -370,25 +396,14 @@ def evaluate_interior_point(
     resolutions = (
         cfg.base_resolution,
         cfg.base_resolution * cfg.convergence_factor,
-        cfg.base_resolution * cfg.convergence_factor**2,
+        cfg.base_resolution * (cfg.convergence_factor**2),
     )
 
     results: List[Dict[str, Any]] = []
-
-    for resolution in resolutions:
-        result = solver_fn(
-            cfg,
-            chi,
-            theta,
-            r_start,
-            r_end,
-            resolution,
-        )
-        _validate_solver_result(
-            result,
-            f"solveur résolution {resolution}",
-        )
-        results.append(result)
+    for res in resolutions:
+        res_output = solver_fn(cfg, chi, theta, r_start, r_end, res)
+        _validate_solver_result(res_output, f"solveur résolution {res}")
+        results.append(res_output)
 
     continuous_observables = (
         "omega_conf_min",
@@ -399,32 +414,21 @@ def evaluate_interior_point(
     )
 
     convergence_report: Dict[str, Any] = {}
-
     for key in continuous_observables:
         study = convergence_study(
-            [result[key] for result in results],
+            [float(res[key]) for res in results],
             refinement_ratio=float(cfg.convergence_factor),
         )
-
         for metric, value in study.items():
             if metric == "values":
                 continue
             convergence_report[f"convergence_{key}_{metric}"] = value
 
-    cauchy_values = [
-        bool(result["is_cauchy_regular"])
-        for result in results
-    ]
-    cauchy_stable = (
-        cauchy_values[0] == cauchy_values[1] == cauchy_values[2]
-    )
+    cauchy_values = [bool(res["is_cauchy_regular"]) for res in results]
+    cauchy_stable = (cauchy_values[0] == cauchy_values[1] == cauchy_values[2])
 
-    tau_status = convergence_report[
-        "convergence_tau_eff_interior_convergence_status"
-    ]
-    tau_relative_error = convergence_report[
-        "convergence_tau_eff_interior_fine_grid_relative_error_estimate"
-    ]
+    tau_status = convergence_report["convergence_tau_eff_interior_convergence_status"]
+    tau_relative_error = convergence_report["convergence_tau_eff_interior_fine_grid_relative_error_estimate"]
 
     return {
         "chi": chi,
@@ -445,7 +449,6 @@ def evaluate_interior_point(
         **convergence_report,
         "is_cauchy_regular_values": cauchy_values,
         "is_cauchy_regular_stable": cauchy_stable,
-        # Compatibilité avec le nom de champ utilisé dans la version précédente.
         "convergence_rel_err_tau": tau_relative_error,
         "convergence_status": tau_status,
     }
@@ -468,24 +471,25 @@ def export_interior_report(
     if safe_records:
         fieldnames = list(
             dict.fromkeys(
-                key
-                for record in safe_records
-                for key in record.keys()
+                key for record in safe_records for key in record.keys()
             )
         )
 
-        with csv_path.open(
-            "w",
-            newline="",
-            encoding="utf-8",
-        ) as f:
+        with csv_path.open("w", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(
                 f,
                 fieldnames=fieldnames,
                 extrasaction="raise",
+                restval="",
             )
             writer.writeheader()
-            writer.writerows(safe_records)
+            for row in safe_records:
+                # Écriture propre : None devient une cellule vide dans le CSV
+                formatted_row = {
+                    k: ("" if v is None else v)
+                    for k, v in row.items()
+                }
+                writer.writerow(formatted_row)
 
     report = {
         "metadata": {
@@ -496,63 +500,25 @@ def export_interior_report(
         },
         "methodological_notes": {
             "coordinate_choice": (
-                "Le solveur raccordé doit employer des coordonnées "
-                "régulières aux horizons, par exemple Kerr-Schild "
-                "entrantes. Ce script ne réalise pas lui-même cette "
-                "transformation."
+                "Le solveur raccordé doit employer des coordonnées régulières aux horizons, "
+                "telles que des coordonnées de type Kerr-Schild entrantes."
             ),
             "radial_domain": (
-                "Pour chi > 0, le domaine demandé est r_end < r < r_-. "
-                "Pour chi = 0, le domaine demandé est à l'intérieur de "
-                "l'horizon extérieur de Schwarzschild."
-            ),
-            "topological_distinction": (
-                "Pour chi > 0 et theta = pi/2, r tend vers la singularité "
-                "annulaire lorsque r tend vers zéro. Hors du plan "
-                "équatorial, Sigma reste positive à r=0 si a != 0. "
-                "Le protocole s'arrête à r_end > 0 et ne démontre ni "
-                "traversée du disque ni continuation vers r < 0."
+                "Pour chi > 0, le domaine intégré est r_end < r < r_start < r_-. "
+                "Pour chi = 0, le domaine est sous l'horizon extérieur de Schwarzschild."
             ),
             "convergence": (
-                "Trois résolutions géométriquement raffinées sont "
-                "comparées. L'ordre observé et Richardson sont des "
-                "diagnostics numériques conditionnels à un régime "
-                "asymptotique ; ils ne constituent pas une validation "
-                "physique."
-            ),
-            "trajectory_limitation": (
-                "Le temps propre effectif n'a de signification physique "
-                "qu'après définition explicite de la trajectoire et de "
-                "la métrique ou prescription dynamique utilisée."
+                "L'ordre de convergence et l'extrapolation de Richardson nécessitent "
+                "un régime asymptotique monotone. Sur des exposants dérivés d'ajustements, "
+                "l'ordre observé peut présenter des instabilités."
             ),
         },
-        "unverified_hypotheses": [
-            "Accessibilité effective de la singularité annulaire.",
-            "Continuation régulière à travers le disque intérieur "
-            "hors équateur.",
-            "Stabilité non linéaire de l'horizon de Cauchy.",
-            "Rétroaction du potentiel quantique sur la géométrie.",
-            "La régularité numérique locale ne démontre pas une "
-            "régularité globale.",
-            "Trois résolutions ne suffisent pas à démontrer à elles "
-            "seules l'existence d'un régime asymptotique stable.",
-        ],
         "results": safe_records,
     }
 
     json_path = out_dir / "ring_singularity_report.json"
-
-    with json_path.open(
-        "w",
-        encoding="utf-8",
-    ) as f:
-        json.dump(
-            report,
-            f,
-            indent=2,
-            ensure_ascii=False,
-            allow_nan=False,
-        )
+    with json_path.open("w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2, ensure_ascii=False, allow_nan=False)
 
 
 # =====================================================================
@@ -561,13 +527,17 @@ def export_interior_report(
 
 def main(
     cfg: Optional[InteriorDomainConfig] = None,
-    solver_fn: Callable[
-        [InteriorDomainConfig, float, float, float, float, int],
-        Dict[str, Any],
-    ] = run_interior_quantum_extension,
+    solver_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    allow_dummy_fallback: bool = False,
 ) -> List[Dict[str, Any]]:
     cfg = cfg or InteriorDomainConfig()
     validate_config(cfg)
+
+    if solver_fn is None:
+        if allow_dummy_fallback:
+            solver_fn = make_dummy_interior_solver()
+        else:
+            solver_fn = run_interior_quantum_extension
 
     records = [
         evaluate_interior_point(cfg, chi, theta, solver_fn)
@@ -580,4 +550,13 @@ def main(
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="Exploration du domaine intérieur de Kerr.")
+    parser.add_argument("--dummy", action="store_true", help="Utiliser le solveur factice de test au lieu du solveur réel.")
+    args = parser.parse_args()
+
+    try:
+        main(allow_dummy_fallback=args.dummy)
+        print("Calcul intérieur terminé avec succès.")
+    except NotImplementedError as exc:
+        print(f"Erreur d'intégration : {exc}", file=sys.stderr)
+        sys.exit(1)
