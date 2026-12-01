@@ -1,0 +1,533 @@
+"""
+Effet de la masse scalaire effective mu sur la saturation du temps propre radial
+tau_dop(r_*) à la résonance interne k_- = omega - m * Omega_H^- = 0.
+
+Adapte compare_critical_r_star_max pour balayer mu ∈ {0.0, 0.2, 0.5}
+à (a/M)_crit et diagnostiquer si la masse :
+  - déclenche la saturation (tau_dop borné quand mu > 0),
+  - supprime la saturation (croissance réapparaît quand mu > 0),
+  - ou laisse le régime asymptotique inchangé (variations quantifiées).
+
+Sorties :
+  - mu_effect_saturation.csv        (tableau complet)
+  - mu_effect_profiles.png          (Ω²(r*) et τ_dop(r*) pour chaque mu)
+  - mu_effect_convergence.png       (τ_final et dérive vs r*_max)
+
+À placer à côté de kerr_bohm_probe.py.
+"""
+
+from __future__ import annotations
+
+import csv
+from dataclasses import replace
+from typing import Any
+
+import matplotlib.pyplot as plt
+import numpy as np
+from scipy.optimize import brentq
+
+from kerr_bohm_probe import KerrGeometry, KerrProbeConfig, integrate_probe_mode
+
+
+# ---------------------------------------------------------------------------
+# 1. Localisation de la résonance k_- = 0 (indépendante de mu)
+# ---------------------------------------------------------------------------
+
+def find_critical_chi(M: float, omega: float, m: int) -> float:
+    """
+    Retourne (a/M)_crit ∈ (0, 1) tel que k_- = omega - m * Omega_H^- = 0.
+    Indépendant de mu (k_- ne dépend que de a/M, omega, m).
+    Lève ValueError si aucun zéro sous-extrémal n'existe.
+    """
+    if m == 0:
+        raise ValueError("m = 0 : k_- = omega est indépendant du spin a/M.")
+
+    def k_minus_fn(chi: float) -> float:
+        geom = KerrGeometry.from_params(M, chi * M)
+        return float(omega - m * geom.omega_h_minus)
+
+    chi_grid = np.linspace(1e-6, 1.0 - 1e-7, 2000)
+    vals = np.array([k_minus_fn(float(c)) for c in chi_grid])
+    sign_changes = np.where(np.diff(np.signbit(vals)))[0]
+    if len(sign_changes) == 0:
+        raise ValueError(
+            f"Aucune résonance k_- = 0 pour M={M}, omega={omega}, m={m}."
+        )
+    idx = int(sign_changes[0])
+    return float(
+        brentq(
+            k_minus_fn,
+            float(chi_grid[idx]),
+            float(chi_grid[idx + 1]),
+            xtol=1e-13,
+            rtol=1e-13,
+        )
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2. Classification du comportement asymptotique de tau_dop(r_*)
+# ---------------------------------------------------------------------------
+
+def classify_tau_tail_behavior(
+    r_star: np.ndarray,
+    tau_dop: np.ndarray,
+    omega_sq: np.ndarray,
+    tail_fraction: float,
+) -> dict[str, Any]:
+    """
+    Analyse la queue de tau_dop(r_*) (dernière fraction `tail_fraction`) pour
+    distinguer :
+      - 'saturation_plateau'      : integrande nulle ou tau plat sur la queue,
+      - 'linear_growth'           : tau ~ a + b*r_* (b ≠ 0),
+      - 'exponential_growth'      : log(tau) ~ alpha*r_* avec alpha > 0,
+      - 'transitional_or_sublinear' : régime mixte.
+    """
+    n = len(r_star)
+    start = max(0, int((1.0 - tail_fraction) * n))
+    rs = r_star[start:]
+    tc = tau_dop[start:]
+    om = omega_sq[start:]
+
+    if len(rs) < 5:
+        return {
+            "regime": "insufficient_tail",
+            "mean_dtau_drs": np.nan,
+            "r2_linear": np.nan,
+            "r2_exp": np.nan,
+            "frac_omega2_gt_0_tail": np.nan,
+        }
+
+    dtau_total = float(tc[-1] - tc[0])
+    drs_total = float(rs[-1] - rs[0])
+    mean_slope = dtau_total / drs_total if drs_total > 0.0 else np.nan
+    frac_positive = float(np.mean(om > 0.0))
+    tau_scale = max(abs(tc[-1]), abs(tc[0]), 1.0)
+
+    # Cas saturation : integrande nulle partout, ou tau plat à la précision machine
+    if frac_positive == 0.0 or abs(dtau_total) < 1e-10 * tau_scale:
+        return {
+            "regime": "saturation_plateau",
+            "mean_dtau_drs": 0.0,
+            "r2_linear": 1.0,
+            "r2_exp": np.nan,
+            "frac_omega2_gt_0_tail": frac_positive,
+        }
+
+    # Ajustement linéaire tau = a + b*r_*
+    r2_lin = np.nan
+    if len(rs) >= 3:
+        lin_slope, lin_inter = np.polyfit(rs, tc, 1)
+        lin_pred = lin_inter + lin_slope * rs
+        ss_res = float(np.sum((tc - lin_pred) ** 2))
+        ss_tot = float(np.sum((tc - np.mean(tc)) ** 2))
+        r2_lin = 1.0 - ss_res / ss_tot if ss_tot > 0.0 else np.nan
+
+    # Ajustement exponentiel log(tau) = a + alpha*r_*
+    r2_exp, exp_rate = np.nan, np.nan
+    mask_pos = tc > 0.0
+    if np.sum(mask_pos) >= 5:
+        log_tc = np.log(tc[mask_pos])
+        rs_pos = rs[mask_pos]
+        exp_rate, exp_inter = np.polyfit(rs_pos, log_tc, 1)
+        exp_pred = exp_inter + exp_rate * rs_pos
+        ss_res = float(np.sum((log_tc - exp_pred) ** 2))
+        ss_tot = float(np.sum((log_tc - np.mean(log_tc)) ** 2))
+        r2_exp = 1.0 - ss_res / ss_tot if ss_tot > 0.0 else np.nan
+
+    if (
+        np.isfinite(r2_exp)
+        and exp_rate > 1e-3
+        and (not np.isfinite(r2_lin) or r2_exp > r2_lin + 1e-4)
+    ):
+        regime = "exponential_growth"
+    elif np.isfinite(r2_lin) and r2_lin >= 0.99:
+        regime = "linear_growth"
+    else:
+        regime = "transitional_or_sublinear"
+
+    return {
+        "regime": regime,
+        "mean_dtau_drs": float(mean_slope),
+        "r2_linear": float(r2_lin),
+        "r2_exp": float(r2_exp),
+        "frac_omega2_gt_0_tail": frac_positive,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3. Balayage (mu, r*_max) à (a/M)_crit
+# ---------------------------------------------------------------------------
+
+def run_mu_comparison(
+    base_cfg: KerrProbeConfig,
+    mu_values: tuple[float, ...] = (0.0, 0.2, 0.5),
+    r_star_max_values: tuple[float, ...] = (40.0, 80.0, 160.0),
+    keep_constant_step: bool = True,
+    output_csv: str = "mu_effect_saturation.csv",
+) -> tuple[list[dict[str, Any]], float, dict[tuple[float, float], dict]]:
+    """
+    Exécute le probe à (a/M)_crit pour toutes les combinaisons (mu, r*_max),
+    classifie la queue et exporte un CSV.
+
+    Returns
+    -------
+    rows : list[dict]
+        Tableau de résultats (une ligne par (mu, r*_max)).
+    chi_crit : float
+        (a/M)_crit commun à tous les mu.
+    cache : dict[(mu, r*_max) -> res_i]
+        Résultats bruts indexés pour le tracé.
+    """
+    chi_crit = find_critical_chi(base_cfg.M, base_cfg.omega, base_cfg.m)
+    a_crit = chi_crit * base_cfg.M
+
+    base_span = base_cfg.r_star_max - base_cfg.r_star_min
+    points_per_unit = base_cfg.num_points / max(base_span, 1e-12)
+
+    rows: list[dict[str, Any]] = []
+    cache: dict[tuple[float, float], dict] = {}
+
+    for mu in mu_values:
+        prev_tau: float | None = None
+        for rs_max in sorted(r_star_max_values):
+            n_pts = (
+                max(100, int(round(points_per_unit * (rs_max - base_cfg.r_star_min))))
+                if keep_constant_step
+                else base_cfg.num_points
+            )
+            cfg_i = replace(
+                base_cfg,
+                a=a_crit,
+                mu=float(mu),
+                r_star_max=float(rs_max),
+                num_points=int(n_pts),
+            )
+
+            try:
+                res_i = integrate_probe_mode(cfg_i)
+            except Exception as exc:
+                print(f"[WARN] mu={mu}, r*_max={rs_max} : {exc}")
+                rows.append({
+                    "mu": float(mu),
+                    "a_over_M_crit": float(chi_crit),
+                    "r_star_max": float(rs_max),
+                    "num_points": int(n_pts),
+                    "k_minus": np.nan,
+                    "eps_minus_terminal": np.nan,
+                    "tau_final": np.nan,
+                    "delta_tau_from_prev": np.nan,
+                    "rel_delta_tau_from_prev": np.nan,
+                    "tail_regime": "error",
+                    "mean_dtau_drs_tail": np.nan,
+                    "frac_omega2_gt_0_tail": np.nan,
+                    "slope_p": np.nan,
+                    "slope_r2": np.nan,
+                    "wronskian_drift": np.nan,
+                    "error": str(exc),
+                })
+                continue
+
+            cache[(float(mu), float(rs_max))] = res_i
+
+            diag_i = classify_tau_tail_behavior(
+                r_star=np.asarray(res_i["r_star"], dtype=float),
+                tau_dop=np.asarray(res_i["tau_dop"], dtype=float),
+                omega_sq=np.asarray(res_i["omega_sq"], dtype=float),
+                tail_fraction=cfg_i.tail_fraction,
+            )
+
+            tau_fin = float(res_i["tau_final"])
+            delta_tau = tau_fin - prev_tau if prev_tau is not None else np.nan
+            rel_delta = (
+                abs(delta_tau) / max(abs(tau_fin), 1e-30)
+                if prev_tau is not None
+                else np.nan
+            )
+            prev_tau = tau_fin
+
+            rows.append({
+                "mu": float(mu),
+                "a_over_M_crit": float(chi_crit),
+                "r_star_max": float(rs_max),
+                "num_points": int(n_pts),
+                "k_minus": float(res_i["k_minus"]),
+                "eps_minus_terminal": float(res_i["eps_minus"][-1]),
+                "tau_final": tau_fin,
+                "delta_tau_from_prev": float(delta_tau) if np.isfinite(delta_tau) else np.nan,
+                "rel_delta_tau_from_prev": float(rel_delta) if np.isfinite(rel_delta) else np.nan,
+                "tail_regime": diag_i["regime"],
+                "mean_dtau_drs_tail": diag_i["mean_dtau_drs"],
+                "frac_omega2_gt_0_tail": diag_i["frac_omega2_gt_0_tail"],
+                "slope_p": float(res_i["slope_p"]),
+                "slope_r2": float(res_i["slope_r2"]),
+                "wronskian_drift": float(res_i["wronskian_drift"]),
+                "error": "",
+            })
+
+    if rows:
+        with open(output_csv, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(rows)
+        print(f"Résultats CSV : {output_csv}")
+
+    return rows, chi_crit, cache
+
+
+# ---------------------------------------------------------------------------
+# 4. Interprétation : la masse déclenche-t-elle ou supprime-t-elle la saturation ?
+# ---------------------------------------------------------------------------
+
+def interpret_mass_effect(
+    rows: list[dict[str, Any]],
+    mu_values: tuple[float, ...],
+    ref_mu: float = 0.0,
+) -> tuple[dict[float, dict[str, Any]], dict[float, str]]:
+    """
+    Compare, au plus grand r*_max, le régime asymptotique à mu=ref_mu
+    (référence sans masse) avec les autres mu.
+
+    Returns
+    -------
+    summary : dict[mu -> ligne de référence]
+    verdict : dict[mu -> chaîne d'interprétation]
+    """
+    valid_rows = [r for r in rows if r["tail_regime"] != "error"]
+    if not valid_rows:
+        return {}, {}
+
+    rm = max(r["r_star_max"] for r in valid_rows)
+    by_mu = {r["mu"]: r for r in valid_rows if r["r_star_max"] == rm}
+    ref = by_mu.get(ref_mu)
+
+    verdict: dict[float, str] = {}
+    for mu, r in by_mu.items():
+        if mu == ref_mu or ref is None:
+            continue
+
+        ref_reg = ref["tail_regime"]
+        mu_reg = r["tail_regime"]
+
+        if ref_reg == "saturation_plateau" and mu_reg != "saturation_plateau":
+            verdict[mu] = (
+                f"SUPPRESSION de la saturation "
+                f"({ref_reg} → {mu_reg})"
+            )
+        elif ref_reg != "saturation_plateau" and mu_reg == "saturation_plateau":
+            verdict[mu] = (
+                f"DÉCLENCHEMENT de la saturation "
+                f"({ref_reg} → {mu_reg})"
+            )
+        elif ref_reg == mu_reg:
+            d_frac = r["frac_omega2_gt_0_tail"] - ref["frac_omega2_gt_0_tail"]
+            d_tau = (r["tau_final"] - ref["tau_final"]) / max(
+                abs(ref["tau_final"]), 1e-30
+            )
+            verdict[mu] = (
+                f"régime inchangé ({mu_reg}) ; "
+                f"Δfrac(Ω²>0)={d_frac:+.3e}, Δτ/τ={d_tau:+.3e}"
+            )
+        else:
+            verdict[mu] = f"transition {ref_reg} → {mu_reg}"
+
+    return by_mu, verdict
+
+
+# ---------------------------------------------------------------------------
+# 5. Tracés
+# ---------------------------------------------------------------------------
+
+def plot_mu_profiles(
+    cache: dict[tuple[float, float], dict],
+    mu_values: tuple[float, ...],
+    r_star_max_values: tuple[float, ...],
+    chi_crit: float,
+    out_path: str = "mu_effect_profiles.png",
+) -> None:
+    """Ω²(r*) et τ_dop(r*) pour chaque mu au plus grand r*_max disponible."""
+    rs_max_plot = max(r_star_max_values)
+    fig, (ax_om, ax_tau) = plt.subplots(2, 1, figsize=(9.2, 7.6), sharex=True)
+    fig.suptitle(
+        f"Effet de μ sur Ω²(r*) et τ̃_dop(r*) à (a/M)_crit = {chi_crit:.6f} "
+        f"(k₋ = 0, r*_max = {rs_max_plot:g})",
+        fontsize=11.5,
+    )
+
+    colors = ["tab:blue", "tab:orange", "tab:green", "tab:purple"]
+    linestyles = ["-", "--", "-.", ":"]
+
+    for idx, mu in enumerate(mu_values):
+        key = (float(mu), float(rs_max_plot))
+        if key not in cache:
+            continue
+        res_i = cache[key]
+        rs = np.asarray(res_i["r_star"], dtype=float)
+        om = np.asarray(res_i["omega_sq"], dtype=float)
+        tau = np.asarray(res_i["tau_dop"], dtype=float)
+        color = colors[idx % len(colors)]
+        ls = linestyles[idx % len(linestyles)]
+        label = f"μ={mu:g} (τ_fin={float(res_i['tau_final']):.3e})"
+        ax_om.plot(rs, om, color=color, linestyle=ls, linewidth=1.6, label=label)
+        ax_tau.plot(rs, tau, color=color, linestyle=ls, linewidth=1.8, label=label)
+
+    ax_om.axhline(0.0, color="tab:red", linestyle=":", linewidth=1.2, label="Ω² = 0 (coupure)")
+    ax_om.axhline(1.0, color="0.5", linestyle="--", linewidth=0.9, label="Ω² = 1 (Q = 0)")
+    ax_om.set_yscale("symlog", linthresh=1.0)
+    ax_om.set_ylabel("Ω²(r*) = 1 + Q/m²")
+    ax_om.grid(True, which="both", alpha=0.3)
+    ax_om.legend(loc="best", fontsize=8)
+
+    ax_tau.set_ylabel("τ̃_dop(r*)")
+    ax_tau.set_xlabel("Coordonnée tortue r*")
+    ax_tau.grid(True, alpha=0.3)
+    ax_tau.legend(loc="best", fontsize=8)
+
+    fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.95])
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+    print(f"Figure profils : {out_path}")
+
+
+def plot_mu_convergence(
+    rows: list[dict[str, Any]],
+    mu_values: tuple[float, ...],
+    out_path: str = "mu_effect_convergence.png",
+) -> None:
+    """τ_final(r*_max) et dérive relative entre fenêtres, pour chaque mu."""
+    fig, (ax_tau, ax_conv) = plt.subplots(1, 2, figsize=(12.0, 5.0))
+    fig.suptitle(
+        "Convergence de τ_final(r*_max) selon μ à (a/M)_crit (k₋ = 0)",
+        fontsize=11.5,
+    )
+
+    colors = ["tab:blue", "tab:orange", "tab:green", "tab:purple"]
+    markers = ["o", "s", "^", "D"]
+
+    for idx, mu in enumerate(mu_values):
+        sub = sorted(
+            [r for r in rows if r["mu"] == mu and r["tail_regime"] != "error"],
+            key=lambda r: r["r_star_max"],
+        )
+        if not sub:
+            continue
+        rs = np.array([r["r_star_max"] for r in sub], dtype=float)
+        tf = np.array([r["tau_final"] for r in sub], dtype=float)
+        rel = np.array(
+            [
+                r["rel_delta_tau_from_prev"]
+                if np.isfinite(r["rel_delta_tau_from_prev"])
+                else np.nan
+                for r in sub
+            ],
+            dtype=float,
+        )
+        color = colors[idx % len(colors)]
+        marker = markers[idx % len(markers)]
+
+        ax_tau.plot(rs, tf, marker=marker, color=color, linewidth=1.6,
+                    markersize=7, label=f"μ={mu:g}")
+
+        mask = np.isfinite(rel) & (rel > 0.0)
+        if np.any(mask):
+            ax_conv.semilogy(rs[mask], rel[mask], marker=marker, color=color,
+                             linewidth=1.6, markersize=7, label=f"μ={mu:g}")
+
+    ax_tau.set_xlabel("r*_max")
+    ax_tau.set_ylabel("τ_final")
+    ax_tau.set_xscale("log")
+    ax_tau.set_yscale("log")
+    ax_tau.grid(True, which="both", alpha=0.3)
+    ax_tau.legend(loc="best", fontsize=9)
+    ax_tau.set_title("Valeur finale τ_final(r*_max)")
+
+    ax_conv.set_xlabel("r*_max")
+    ax_conv.set_ylabel("|Δτ_fin| / τ_fin (fenêtres successives)")
+    ax_conv.set_xscale("log")
+    ax_conv.grid(True, which="both", alpha=0.3)
+    ax_conv.legend(loc="best", fontsize=9)
+    ax_conv.set_title("Dérive entre fenêtres (convergence)")
+
+    fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.95])
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+    print(f"Figure convergence : {out_path}")
+
+
+# ---------------------------------------------------------------------------
+# 6. Point d'entrée
+# ---------------------------------------------------------------------------
+
+def main() -> None:
+    base_cfg = KerrProbeConfig(
+        M=1.0,
+        a=0.75,               # remplacé par (a/M)_crit * M
+        omega=0.8,
+        l=1,
+        m=1,
+        mu=0.0,               # remplacé par chaque mu du balayage
+        r_star_min=-35.0,
+        r_star_max=80.0,      # remplacé par chaque r*_max
+        num_points=4600,      # ~40 pts par unité de r* (pas constant)
+        k_minus_affine_tol=1e-6,
+        tail_fraction=0.20,
+    )
+    mu_values = (0.0, 0.2, 0.5)
+    r_star_max_values = (40.0, 80.0, 160.0)
+
+    rows, chi_crit, cache = run_mu_comparison(
+        base_cfg,
+        mu_values=mu_values,
+        r_star_max_values=r_star_max_values,
+        keep_constant_step=True,
+        output_csv="mu_effect_saturation.csv",
+    )
+
+    print(f"\n=== Résonance k₋ = 0 ===")
+    print(f"(a/M)_crit = {chi_crit:.10f}")
+
+    # Tableau détaillé
+    header = (
+        f"{'μ':>5} | {'r*_max':>7} | {'eps_- fin':>10} | {'tau_final':>13} | "
+        f"{'rel_Δτ':>10} | {'régime queue':>24} | {'p':>8} | {'R²':>6}"
+    )
+    print("\n" + header)
+    print("-" * len(header))
+    for r in rows:
+        if r["tail_regime"] == "error":
+            print(f"{r['mu']:5.2f} | {r['r_star_max']:7.0f} | ERREUR : {r['error']}")
+            continue
+        rel_str = (
+            f"{r['rel_delta_tau_from_prev']:.2e}"
+            if np.isfinite(r["rel_delta_tau_from_prev"])
+            else "—"
+        )
+        print(
+            f"{r['mu']:5.2f} | {r['r_star_max']:7.0f} | "
+            f"{r['eps_minus_terminal']:10.2e} | {r['tau_final']:13.6e} | "
+            f"{rel_str:>10} | {r['tail_regime']:>24} | "
+            f"{r['slope_p']:8.4f} | {r['slope_r2']:6.4f}"
+        )
+
+    # Verdict explicite
+    _, verdict = interpret_mass_effect(rows, mu_values, ref_mu=0.0)
+    print("\n=== Verdict effet de masse (réf. μ = 0) ===")
+    if not verdict:
+        print("  (pas de comparaison possible)")
+    else:
+        for mu, v in verdict.items():
+            print(f"  μ={mu}: {v}")
+
+    # Figures
+    plot_mu_profiles(
+        cache, mu_values, r_star_max_values, chi_crit,
+        out_path="mu_effect_profiles.png",
+    )
+    plot_mu_convergence(
+        rows, mu_values,
+        out_path="mu_effect_convergence.png",
+    )
+
+
+if __name__ == "__main__":
+    main()
