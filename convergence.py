@@ -1,13 +1,13 @@
+
 # convergence.py
 
 from typing import Any, Dict, List, Optional
 import math
 
 
-def _is_finite_number(value: Any) -> bool:
+def _finite_number(value: Any) -> bool:
     if isinstance(value, bool):
         return False
-
     try:
         return math.isfinite(float(value))
     except (TypeError, ValueError, OverflowError):
@@ -20,42 +20,29 @@ def convergence_study(
     tolerance: float = 1e-3,
 ) -> Dict[str, Any]:
     """
-    Étude de convergence à trois résolutions.
+    Étude à trois résolutions ou davantage.
 
-    `values` doit être ordonné de la résolution la plus grossière
-    vers la résolution la plus fine :
+    Les trois dernières valeurs doivent correspondre à :
+        N, r*N, r²*N
 
-        [Q_N, Q_2N, Q_4N]
-
-    Le rapport de raffinement est :
-
-        r = h_coarse / h_medium = h_medium / h_fine
-
-    Pour une résolution N, 2N, 4N, on a r = 2.
+    Ordre des valeurs : grossière -> moyenne -> fine.
     """
 
     if len(values) < 3:
-        raise ValueError(
-            "La convergence nécessite au moins trois résolutions."
-        )
+        raise ValueError("Trois résolutions au minimum sont requises.")
 
-    if refinement_ratio <= 1.0:
-        raise ValueError("refinement_ratio doit être strictement > 1.")
+    if not math.isfinite(refinement_ratio) or refinement_ratio <= 1:
+        raise ValueError("Le rapport de raffinement doit être fini et > 1.")
 
-    q_coarse = values[-3]
-    q_medium = values[-2]
-    q_fine = values[-1]
+    if not math.isfinite(tolerance) or tolerance <= 0:
+        raise ValueError("La tolérance doit être finie et positive.")
 
-    if not (
-        _is_finite_number(q_coarse)
-        and _is_finite_number(q_medium)
-        and _is_finite_number(q_fine)
-    ):
+    selected = values[-3:]
+
+    if not all(_finite_number(v) for v in selected):
         return {
-            "values": [q_coarse, q_medium, q_fine],
+            "values": selected,
             "refinement_ratio": refinement_ratio,
-            "abs_diff_coarse_medium": None,
-            "abs_diff_medium_fine": None,
             "observed_order": None,
             "richardson_extrapolated_value": None,
             "fine_grid_error_estimate": None,
@@ -63,95 +50,83 @@ def convergence_study(
             "convergence_status": "not_assessable_non_finite_value",
         }
 
-    q_coarse = float(q_coarse)
-    q_medium = float(q_medium)
-    q_fine = float(q_fine)
+    q0, q1, q2 = map(float, selected)
 
-    diff_coarse_medium = q_medium - q_coarse
-    diff_medium_fine = q_fine - q_medium
+    d01 = q1 - q0
+    d12 = q2 - q1
 
-    abs_diff_coarse_medium = abs(diff_coarse_medium)
-    abs_diff_medium_fine = abs(diff_medium_fine)
+    abs_d01 = abs(d01)
+    abs_d12 = abs(d12)
 
-    observed_order: Optional[float] = None
-    richardson_value: Optional[float] = None
-    fine_error: Optional[float] = None
-    relative_error: Optional[float] = None
-
-    if abs_diff_medium_fine <= 1e-15:
-        if abs_diff_coarse_medium <= 1e-15:
-            richardson_value = q_fine
-            fine_error = 0.0
-            relative_error = 0.0
-
-        return {
-            "values": [q_coarse, q_medium, q_fine],
-            "refinement_ratio": refinement_ratio,
-            "abs_diff_coarse_medium": abs_diff_coarse_medium,
-            "abs_diff_medium_fine": abs_diff_medium_fine,
-            "observed_order": observed_order,
-            "richardson_extrapolated_value": richardson_value,
-            "fine_grid_error_estimate": fine_error,
-            "fine_grid_relative_error_estimate": relative_error,
-            "convergence_status": (
-                "saturated_or_not_assessable"
-                if richardson_value is None
-                else "converged_within_requested_tolerance"
-            ),
-        }
-
-    observed_order = math.log(
-        abs_diff_coarse_medium / abs_diff_medium_fine
-    ) / math.log(refinement_ratio)
-
-    denominator = refinement_ratio**observed_order - 1.0
-
-    if abs(denominator) > 1e-15:
-        richardson_value = q_fine + (
-            diff_medium_fine / denominator
-        )
-
-        fine_error = abs(
-            diff_medium_fine / denominator
-        )
-
-        if abs(richardson_value) > 1e-15:
-            relative_error = fine_error / abs(richardson_value)
-
-    status = _classify_convergence(
-        observed_order,
-        relative_error,
-        tolerance,
-    )
-
-    return {
-        "values": [q_coarse, q_medium, q_fine],
+    result = {
+        "values": [q0, q1, q2],
         "refinement_ratio": refinement_ratio,
-        "abs_diff_coarse_medium": abs_diff_coarse_medium,
-        "abs_diff_medium_fine": abs_diff_medium_fine,
-        "observed_order": observed_order,
-        "richardson_extrapolated_value": richardson_value,
-        "fine_grid_error_estimate": fine_error,
-        "fine_grid_relative_error_estimate": relative_error,
-        "convergence_status": status,
+        "abs_diff_coarse_medium": abs_d01,
+        "abs_diff_medium_fine": abs_d12,
+        "observed_order": None,
+        "richardson_extrapolated_value": None,
+        "fine_grid_error_estimate": None,
+        "fine_grid_relative_error_estimate": None,
+        "convergence_status": "not_assessable",
     }
 
+    eps = 1e-15
 
-def _classify_convergence(
-    observed_order: Optional[float],
-    relative_error: Optional[float],
-    tolerance: float,
-) -> str:
-    if observed_order is None:
-        return "not_assessable"
+    # Les deux différences sont nulles : valeur numériquement stable.
+    if abs_d01 <= eps and abs_d12 <= eps:
+        result.update({
+            "richardson_extrapolated_value": q2,
+            "fine_grid_error_estimate": 0.0,
+            "fine_grid_relative_error_estimate": 0.0,
+            "convergence_status": "saturated_or_stable",
+        })
+        return result
 
-    if observed_order <= 0.0:
-        return "not_convergent_or_non_asymptotic"
+    # Une seule différence nulle : ordre non estimable.
+    if abs_d01 <= eps or abs_d12 <= eps:
+        result["convergence_status"] = "saturated_or_not_assessable"
+        return result
+
+    # Une alternance du sens de variation signale une suite oscillante.
+    if d01 * d12 < 0:
+        result["convergence_status"] = "oscillatory_non_monotonic"
+        return result
+
+    order = math.log(abs_d01 / abs_d12) / math.log(refinement_ratio)
+
+    result["observed_order"] = order
+
+    if not math.isfinite(order) or order <= 0:
+        result["convergence_status"] = "not_convergent_or_non_asymptotic"
+        return result
+
+    denominator = refinement_ratio ** order - 1.0
+
+    if not math.isfinite(denominator) or abs(denominator) <= eps:
+        result["convergence_status"] = "richardson_not_assessable"
+        return result
+
+    extrapolated = q2 + d12 / denominator
+    fine_error = abs(d12 / denominator)
+
+    relative_error = (
+        fine_error / abs(extrapolated)
+        if abs(extrapolated) > eps
+        else None
+    )
+
+    result.update({
+        "richardson_extrapolated_value": extrapolated,
+        "fine_grid_error_estimate": fine_error,
+        "fine_grid_relative_error_estimate": relative_error,
+    })
 
     if relative_error is None:
-        return "order_estimated_error_not_defined"
+        status = "relative_error_not_defined"
+    elif relative_error < tolerance:
+        status = "converged_within_requested_tolerance"
+    else:
+        status = "converging_but_tolerance_not_reached"
 
-    if relative_error < tolerance:
-        return "converged_within_requested_tolerance"
-
-    return "converging_but_tolerance_not_reached"
+    result["convergence_status"] = status
+    return result
