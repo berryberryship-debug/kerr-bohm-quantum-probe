@@ -1,14 +1,16 @@
 """
 plot_accessibility.py
 ---------------------
-Compare l'enveloppe du potentiel quantique |Q|/m² et le facteur conforme Ω²
-à l'approche de l'horizon de Cauchy r_- pour différents spins a/M.
+Analyse et visualisation comparative de l'enveloppe du potentiel quantique |Q|/m^2
+et du facteur conforme bohmien Ω^2 à l'approche de l'horizon de Cauchy r_-
+pour une famille de spins de Kerr a/M.
 
-Diagnostics :
-  - amplification de |Q|/m²,
-  - nombre de changements de signe de Ω²,
-  - position du premier changement de signe,
-  - rapport de rétrodiffusion interne.
+Diagnostics calculés :
+  - amplification asymptotique de |Q|/m^2,
+  - nombre de transitions de signature de Ω^2 (franchissement de surfaces nodales),
+  - localisation du premier point de rebroussement (zéro le plus proche),
+  - coefficient de réflexion interne |A_out / A_in|,
+  - comportement en régime hautement sous-extrémal (a/M -> 1).
 """
 
 from __future__ import annotations
@@ -17,7 +19,7 @@ import argparse
 import csv
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
-from typing import List, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Union
 
 import matplotlib
 
@@ -37,7 +39,7 @@ from kerr_radial import KerrParameters
 
 @dataclass(frozen=True)
 class AccessibilityPoint:
-    """Résumé diagnostique pour un spin donné."""
+    """Enregistrement structuré des grandeurs physiques calculées pour un spin donné."""
     spin: float
     k_minus: float
     max_abs_Q_over_m2: float
@@ -53,38 +55,47 @@ def plot_spin_comparison(
     m: int = 1,
     mu: float = 0.0,
     theta: float = np.pi / 4.0,
-    output_plot: str | Path = "kerr_accessibility_profiles.png",
-    output_csv: str | Path | None = None,
+    output_plot: Union[str, Path] = "kerr_accessibility_profiles.png",
+    output_csv: Optional[Union[str, Path]] = None,
     r_star_min: float = -30.0,
     base_points: int = 6000,
+    verbose: bool = True,
 ) -> List[AccessibilityPoint]:
-    """Génère les profils comparatifs et retourne les diagnostics par spin."""
+    """
+    Exécute le balayage multi-spins, trace les profils asymptotiques log-log et semilogx,
+    et compile les métriques dans un tableau d'observables.
+    """
     if not spins:
         raise ValueError("La liste des spins ne peut pas être vide.")
     if mu < 0.0:
-        raise ValueError("mu doit être >= 0.")
+        raise ValueError("La masse scalaire mu doit être positive ou nulle.")
 
-    spins = sorted(float(s) for s in spins)
-    for spin in spins:
+    sorted_spins = sorted(float(s) for s in spins)
+    for spin in sorted_spins:
         if not (0.0 <= spin < 1.0):
             raise ValueError(f"Chaque spin doit satisfaire 0 <= a/M < 1 (reçu {spin}).")
 
     fig, axes = plt.subplots(2, 1, figsize=(11, 9), sharex=True)
     title_mu = f", μ = {mu:.2f}" if mu > 0.0 else ""
     fig.suptitle(
-        f"Sonde Quantique de Madelung-Bohm dans Kerr\n"
+        f"Sonde Quantique de Madelung-Bohm dans la Géométrie de Kerr\n"
         f"(M = 1, ω = {omega}, ℓ = {l}, m = {m}, θ = π/4{title_mu})",
         fontsize=13,
     )
 
     results: List[AccessibilityPoint] = []
 
-    for spin in spins:
-        params = KerrParameters(M=1.0, a=spin)
-        kappa_minus = max(params.kappa_minus, 1e-6)
+    if verbose:
+        print("=============================================================================")
+        print("            Analyse d'Accessibilité Conforme à l'Horizon de Cauchy           ")
+        print("=============================================================================")
 
-        # Ajustement de r_star_upper pour résoudre l'asymptote Cauchy
-        # Sans excéder la plage où eps_minus sous-dépasse en double précision
+    for spin in sorted_spins:
+        params = KerrParameters(M=1.0, a=spin)
+        kappa_minus = max(float(params.kappa_minus), 1e-6)
+
+        # Ajustement rigoureux de la borne supérieure r*_max pour capturer
+        # la zone asymptotique sans excéder les capacités de float64
         r_star_upper = min(120.0, max(35.0, 3.5 / kappa_minus))
         n_points = max(20, int(base_points * (1.0 + 0.8 * (spin - 0.5))))
 
@@ -109,7 +120,7 @@ def plot_spin_comparison(
         )
 
         if np.count_nonzero(valid_dist) < 2:
-            raise RuntimeError(f"Pas assez de points valides pour a/M={spin}.")
+            raise RuntimeError(f"Échantillonnage insuffisant de points valides pour a/M = {spin}.")
 
         max_q = float(np.max(np.abs(Q_m2[valid_dist])))
         n_zeros = count_sign_changes(omega_sq[valid_dist])
@@ -130,11 +141,12 @@ def plot_spin_comparison(
         results.append(point)
 
         ratio_text = f"{res.reflection_ratio:.5f}" if np.isfinite(res.reflection_ratio) else "N/A"
-        print(
-            f"a/M = {spin:.4f}  |  k₋ = {res.k_minus:+.5f}  |  "
-            f"max|Q|/m² = {max_q:.3e}  |  zéros(Ω²) = {n_zeros:2d}  |  "
-            f"1er rebroussement (r-r₋) = {first_off:.3e}  |  |A_out/A_in| = {ratio_text}"
-        )
+        if verbose:
+            print(
+                f"a/M = {spin:.4f}  |  k₋ = {res.k_minus:+.5f}  |  "
+                f"max|Q|/m² = {max_q:.3e}  |  zéros = {n_zeros:2d}  |  "
+                f"1er zéro (r-r₋) = {first_off:.3e}  |  |A_out/A_in| = {ratio_text}"
+            )
 
         label = f"a/M = {spin:.3f}  |  k₋ = {res.k_minus:+.4f}"
         axes[0].loglog(
@@ -155,22 +167,21 @@ def plot_spin_comparison(
     axes[0].grid(True, which="both", ls="--", alpha=0.45)
     axes[0].legend(fontsize=8, loc="best")
 
-    axes[1].axhline(0.0, lw=1.1, ls=":")
+    axes[1].axhline(0.0, lw=1.1, ls=":", color="black")
     axes[1].set_ylabel(r"$\Omega^2(r,\theta)$ (borné à ±50)")
     axes[1].set_xlabel(r"Distance radiale à l'horizon interne $(r - r_-)$")
-    axes[1].set_title(r"Oscillations de signature et surfaces $\Omega^2 = 0$")
+    axes[1].set_title(r"Oscillations de signature et franchissements de $\Omega^2 = 0$")
     axes[1].grid(True, which="both", ls="--", alpha=0.45)
 
     plt.tight_layout()
-    output_plot = Path(output_plot)
-    plt.savefig(output_plot, dpi=220, bbox_inches="tight")
+    output_plot_path = Path(output_plot)
+    plt.savefig(output_plot_path, dpi=220, bbox_inches="tight")
     plt.close(fig)
 
-    print(f"\nFigure sauvegardée → {output_plot.resolve()}")
-
     if output_csv is not None:
-        path = Path(output_csv)
-        with path.open("w", newline="", encoding="utf-8") as handle:
+        csv_path = Path(output_csv)
+        csv_path.parent.mkdir(parents=True, exist_ok=True)
+        with csv_path.open("w", newline="", encoding="utf-8") as handle:
             writer = csv.DictWriter(
                 handle,
                 fieldnames=[f.name for f in fields(AccessibilityPoint)],
@@ -179,23 +190,36 @@ def plot_spin_comparison(
             for pt in results:
                 writer.writerow(asdict(pt))
 
-        print(f"Diagnostics sauvegardés → {path.resolve()}")
+        if verbose:
+            print(f"Données sauvegardées en CSV → {csv_path.resolve()}")
+
+    if verbose:
+        print(f"Figure finale générée → {output_plot_path.resolve()}")
 
     return results
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Comparaison de l'accessibilité quantique dans Kerr.")
-    parser.add_argument("--spins", type=float, nargs="+", default=[0.50, 0.90, 0.99, 0.999])
-    parser.add_argument("--omega", type=float, default=0.80)
-    parser.add_argument("--l", type=int, default=1)
-    parser.add_argument("--m", type=int, default=1)
-    parser.add_argument("--mu", type=float, default=0.0)
-    parser.add_argument("--theta", type=float, default=np.pi / 4.0)
+    parser = argparse.ArgumentParser(
+        description="Génération des profils d'accessibilité de Bohm dans Kerr."
+    )
+    parser.add_argument(
+        "--spins",
+        type=float,
+        nargs="+",
+        default=[0.50, 0.90, 0.99, 0.999],
+        help="Liste des valeurs de spin a/M",
+    )
+    parser.add_argument("--omega", type=float, default=0.80, help="Fréquence de l'onde")
+    parser.add_argument("--l", type=int, default=1, help="Mode l")
+    parser.add_argument("--m", type=int, default=1, help="Mode m")
+    parser.add_argument("--mu", type=float, default=0.0, help="Masse scalaire")
+    parser.add_argument("--theta", type=float, default=np.pi / 4.0, help="Angle polaire theta")
     parser.add_argument("--output", type=str, default="kerr_accessibility_profiles.png")
-    parser.add_argument("--csv", type=str, default=None)
-    parser.add_argument("--r-star-min", type=float, default=-30.0)
-    parser.add_argument("--points", type=int, default=6000)
+    parser.add_argument("--csv", type=str, default=None, help="Fichier CSV de sortie")
+    parser.add_argument("--r-star-min", type=float, default=-30.0, help="r*_min")
+    parser.add_argument("--points", type=int, default=6000, help="Nombre de points de calcul")
+    parser.add_argument("--quiet", action="store_true", help="Mode silencieux")
     return parser.parse_args()
 
 
@@ -212,4 +236,5 @@ if __name__ == "__main__":
         output_csv=args.csv,
         r_star_min=args.r_star_min,
         base_points=args.points,
+        verbose=not args.quiet,
     )
