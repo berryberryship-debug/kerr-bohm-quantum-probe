@@ -1,7 +1,16 @@
+#!/usr/bin/env python3
+"""
+convergence.py
 
-# convergence.py
+Outils communs d'étude de convergence à trois résolutions et extrapolation
+de Richardson.
 
-from typing import Any, Dict, List, Optional
+Les valeurs doivent être ordonnées de la résolution la plus grossière à la
+plus fine. L'estimation d'ordre suppose un régime asymptotique et une
+convergence monotone des trois valeurs.
+"""
+
+from typing import Any, Dict, List
 import math
 
 
@@ -20,49 +29,40 @@ def convergence_study(
     tolerance: float = 1e-3,
 ) -> Dict[str, Any]:
     """
-    Étude à trois résolutions ou davantage.
+    Étude de convergence sur les trois dernières résolutions.
 
-    Les trois dernières valeurs doivent correspondre à :
-        N, r*N, r²*N
+    Pour N, r*N, r²*N :
+      p_obs = ln(|Q_N-Q_rN| / |Q_rN-Q_r²N|) / ln(r)
 
-    Ordre des valeurs : grossière -> moyenne -> fine.
+    Richardson :
+      Q_ext = Q_fine + (Q_fine-Q_medium)/(r**p_obs - 1)
+
+    L'erreur fine estimée est |Q_ext-Q_fine|.
+
+    Une valeur relative n'est pas définie lorsque Q_ext est nul ou
+    numériquement très proche de zéro.
     """
-
     if len(values) < 3:
         raise ValueError("Trois résolutions au minimum sont requises.")
 
-    if not math.isfinite(refinement_ratio) or refinement_ratio <= 1:
-        raise ValueError("Le rapport de raffinement doit être fini et > 1.")
+    if (
+        not _finite_number(refinement_ratio)
+        or float(refinement_ratio) <= 1.0
+    ):
+        raise ValueError("refinement_ratio doit être fini et strictement > 1.")
 
-    if not math.isfinite(tolerance) or tolerance <= 0:
-        raise ValueError("La tolérance doit être finie et positive.")
+    if not _finite_number(tolerance) or float(tolerance) <= 0.0:
+        raise ValueError("tolerance doit être finie et strictement positive.")
 
+    ratio = float(refinement_ratio)
+    tol = float(tolerance)
     selected = values[-3:]
 
-    if not all(_finite_number(v) for v in selected):
-        return {
-            "values": selected,
-            "refinement_ratio": refinement_ratio,
-            "observed_order": None,
-            "richardson_extrapolated_value": None,
-            "fine_grid_error_estimate": None,
-            "fine_grid_relative_error_estimate": None,
-            "convergence_status": "not_assessable_non_finite_value",
-        }
-
-    q0, q1, q2 = map(float, selected)
-
-    d01 = q1 - q0
-    d12 = q2 - q1
-
-    abs_d01 = abs(d01)
-    abs_d12 = abs(d12)
-
-    result = {
-        "values": [q0, q1, q2],
-        "refinement_ratio": refinement_ratio,
-        "abs_diff_coarse_medium": abs_d01,
-        "abs_diff_medium_fine": abs_d12,
+    result: Dict[str, Any] = {
+        "values": selected,
+        "refinement_ratio": ratio,
+        "abs_diff_coarse_medium": None,
+        "abs_diff_medium_fine": None,
         "observed_order": None,
         "richardson_extrapolated_value": None,
         "fine_grid_error_estimate": None,
@@ -70,44 +70,62 @@ def convergence_study(
         "convergence_status": "not_assessable",
     }
 
+    if not all(_finite_number(value) for value in selected):
+        result["convergence_status"] = "not_assessable_non_finite_value"
+        return result
+
+    q_coarse, q_medium, q_fine = map(float, selected)
+    d_coarse_medium = q_medium - q_coarse
+    d_medium_fine = q_fine - q_medium
+
+    abs_d_coarse_medium = abs(d_coarse_medium)
+    abs_d_medium_fine = abs(d_medium_fine)
+
+    result["values"] = [q_coarse, q_medium, q_fine]
+    result["abs_diff_coarse_medium"] = abs_d_coarse_medium
+    result["abs_diff_medium_fine"] = abs_d_medium_fine
+
     eps = 1e-15
 
-    # Les deux différences sont nulles : valeur numériquement stable.
-    if abs_d01 <= eps and abs_d12 <= eps:
+    if abs_d_coarse_medium <= eps and abs_d_medium_fine <= eps:
         result.update({
-            "richardson_extrapolated_value": q2,
+            "richardson_extrapolated_value": q_fine,
             "fine_grid_error_estimate": 0.0,
             "fine_grid_relative_error_estimate": 0.0,
             "convergence_status": "saturated_or_stable",
         })
         return result
 
-    # Une seule différence nulle : ordre non estimable.
-    if abs_d01 <= eps or abs_d12 <= eps:
+    if abs_d_coarse_medium <= eps or abs_d_medium_fine <= eps:
         result["convergence_status"] = "saturated_or_not_assessable"
         return result
 
-    # Une alternance du sens de variation signale une suite oscillante.
-    if d01 * d12 < 0:
+    # Richardson standard exige ici un comportement monotone vers la limite.
+    if d_coarse_medium * d_medium_fine < 0.0:
         result["convergence_status"] = "oscillatory_non_monotonic"
         return result
 
-    order = math.log(abs_d01 / abs_d12) / math.log(refinement_ratio)
-
+    order = math.log(
+        abs_d_coarse_medium / abs_d_medium_fine
+    ) / math.log(ratio)
     result["observed_order"] = order
 
-    if not math.isfinite(order) or order <= 0:
+    if not math.isfinite(order) or order <= 0.0:
         result["convergence_status"] = "not_convergent_or_non_asymptotic"
         return result
 
-    denominator = refinement_ratio ** order - 1.0
+    try:
+        denominator = ratio ** order - 1.0
+    except OverflowError:
+        result["convergence_status"] = "richardson_not_assessable"
+        return result
 
     if not math.isfinite(denominator) or abs(denominator) <= eps:
         result["convergence_status"] = "richardson_not_assessable"
         return result
 
-    extrapolated = q2 + d12 / denominator
-    fine_error = abs(d12 / denominator)
+    extrapolated = q_fine + d_medium_fine / denominator
+    fine_error = abs(d_medium_fine / denominator)
 
     relative_error = (
         fine_error / abs(extrapolated)
@@ -123,7 +141,7 @@ def convergence_study(
 
     if relative_error is None:
         status = "relative_error_not_defined"
-    elif relative_error < tolerance:
+    elif relative_error < tol:
         status = "converged_within_requested_tolerance"
     else:
         status = "converging_but_tolerance_not_reached"
