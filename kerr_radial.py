@@ -59,7 +59,7 @@ class KerrParameters:
 
     def r_star_from_r(self, r: float) -> float:
         """
-        Coordonnée tortue analytique r*(r) dans l'intervalle r_- < r < r_+.
+        Coordonnée tortue analytique r*(r) dans l'intervalle inter-horizons.
         Convention : r* -> -infini lorsque r -> r_+ et r* -> +infini lorsque r -> r_-.
         """
         if not (self.r_minus < r < self.r_plus):
@@ -72,27 +72,79 @@ class KerrParameters:
 
     def r_from_r_star(self, r_star: float) -> float:
         """
-        Inversion numérique exacte r(r*) dans (r_-, r_+) via recherche de racine bornée.
-        """
-        if r_star > 20.0:
-            eps = np.exp(-2.0 * self.kappa_minus * (r_star - self.r_minus))
-            r_low = self.r_minus + 0.1 * eps
-            r_high = min(self.r_minus + 10.0 * eps, 0.5 * (self.r_minus + self.r_plus))
-        elif r_star < -20.0:
-            eps = np.exp(2.0 * self.kappa_plus * (r_star - self.r_plus))
-            r_low = max(self.r_plus - 10.0 * eps, 0.5 * (self.r_minus + self.r_plus))
-            r_high = self.r_plus - 0.1 * eps
-        else:
-            r_low = self.r_minus + 1e-14 * (self.r_plus - self.r_minus)
-            r_high = self.r_plus - 1e-14 * (self.r_plus - self.r_minus)
+        Inversion de r*(r) par résolution dans une variable logarithmique.
 
-        return brentq(
-            lambda r: self.r_star_from_r(r) - r_star,
-            r_low,
-            r_high,
-            xtol=1e-15,
-            rtol=1e-15,
+        Pour r* >= 0, on résout u = ln(r-r_-).
+        Pour r* < 0, on résout v = ln(r_+-r).
+
+        Cette représentation évite de demander à float64 de représenter directement
+        une différence d'horizon devenue inférieure à son ulp. La valeur retournée
+        comme r reste un float Python ; les calculs qui exigent la résolution
+        asymptotique doivent conserver eps_minus/eps_plus séparément.
+        """
+        span = self.r_plus - self.r_minus
+        inv_2kp = 1.0 / (2.0 * self.kappa_plus)
+        inv_2km = 1.0 / (2.0 * self.kappa_minus)
+
+        if r_star >= 0.0:
+            u_max = np.log(span * (1.0 - 1e-12))
+            # Estimation asymptotique de u, utilisée uniquement pour initialiser la borne.
+            u_est = -2.0 * self.kappa_minus * (
+                r_star - self.r_minus - inv_2kp * np.log(span)
+            )
+            u_low = min(u_est - 5.0, -50.0)
+
+            def f_u(u: float) -> float:
+                eps_minus = np.exp(u)
+                eps_plus = span - eps_minus
+                r_val = self.r_minus + eps_minus
+                return (
+                    r_val
+                    + inv_2kp * np.log(eps_plus)
+                    - inv_2km * u
+                    - r_star
+                )
+
+            # Si la borne basse est trop éloignée, on l'abaisse sans jamais
+            # former explicitement r_- + exp(u) dans la résolution.
+            while f_u(u_low) < 0.0:
+                u_low -= 20.0
+                if u_low < -1000.0:
+                    raise RuntimeError("Échec d'inversion r* -> r sur la branche interne.")
+
+            u_sol = brentq(f_u, u_low, u_max, xtol=5e-15, rtol=1e-14)
+            eps_minus = np.exp(u_sol)
+
+            # La conversion en r peut nécessairement perdre eps_minus si celui-ci
+            # est inférieur à l'ulp de r_minus. L'information asymptotique exacte
+            # est conservée dans les solveurs par eps_minus.
+            return float(self.r_minus + eps_minus)
+
+        v_max = np.log(span * (1.0 - 1e-12))
+        v_est = 2.0 * self.kappa_plus * (
+            r_star - self.r_plus + inv_2km * np.log(span)
         )
+        v_low = min(v_est - 5.0, -50.0)
+
+        def f_v(v: float) -> float:
+            eps_plus = np.exp(v)
+            eps_minus = span - eps_plus
+            r_val = self.r_plus - eps_plus
+            return (
+                r_val
+                + inv_2kp * v
+                - inv_2km * np.log(eps_minus)
+                - r_star
+            )
+
+        while f_v(v_low) > 0.0:
+            v_low -= 20.0
+            if v_low < -1000.0:
+                raise RuntimeError("Échec d'inversion r* -> r sur la branche externe.")
+
+        v_sol = brentq(f_v, v_low, v_max, xtol=5e-15, rtol=1e-14)
+        eps_plus = np.exp(v_sol)
+        return float(self.r_plus - eps_plus)
 
 
 def carter_separation_constant(
