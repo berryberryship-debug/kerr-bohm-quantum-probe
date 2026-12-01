@@ -14,6 +14,8 @@ IMPORTANT :
   comparées artificiellement à Schwarzschild.
 - Le solveur quantique réel doit être raccordé dans
   run_existing_quantum_pipeline().
+- L'étude de convergence utilise trois résolutions : N, 2N et 4N
+  lorsque convergence_factor=2.
 """
 
 from dataclasses import dataclass, asdict
@@ -25,6 +27,8 @@ import json
 import math
 
 import numpy as np
+
+from convergence import convergence_study
 
 
 # =====================================================================
@@ -105,25 +109,10 @@ def validate_config(cfg: SweepConfig) -> None:
 def _is_finite_number(value: Any) -> bool:
     if isinstance(value, (bool, np.bool_)):
         return False
-
     try:
         return math.isfinite(float(value))
     except (TypeError, ValueError, OverflowError):
         return False
-
-
-def _relative_difference(reference: Any, refined: Any) -> float:
-    if not (_is_finite_number(reference) and _is_finite_number(refined)):
-        return float("nan")
-
-    ref = float(reference)
-    new = float(refined)
-    scale = max(abs(ref), abs(new))
-
-    if scale <= 1e-15:
-        return 0.0
-
-    return abs(new - ref) / scale
 
 
 def _json_safe(value: Any) -> Any:
@@ -151,23 +140,38 @@ def _json_safe(value: Any) -> Any:
 def _validate_solver_result(
     result: Dict[str, Any],
     label: str,
+    require_inner_horizon: bool,
 ) -> None:
     if not isinstance(result, dict):
         raise TypeError(f"{label} doit retourner un dictionnaire.")
 
-    required = (
+    required = [
         "q_conf_min",
         "q_conf_max",
         "q_sign_changes",
-        "tau_eff_to_inner_margin",
         "reflection_transmission_ratio",
-    )
+    ]
+
+    # Schwarzschild n'a pas d'horizon interne r_- : cette observable
+    # n'est donc pas obligatoire pour chi=0.
+    if require_inner_horizon:
+        required.append("tau_eff_to_inner_margin")
 
     missing = [key for key in required if key not in result]
 
     if missing:
         raise ValueError(
             f"{label} : observables manquantes : {', '.join(missing)}"
+        )
+
+    sign_changes = result["q_sign_changes"]
+    if (
+        isinstance(sign_changes, bool)
+        or not isinstance(sign_changes, (int, np.integer))
+        or int(sign_changes) < 0
+    ):
+        raise TypeError(
+            f"{label} : q_sign_changes doit être un entier positif ou nul."
         )
 
 
@@ -183,13 +187,12 @@ def compute_kerr_kinematics(
 ) -> Dict[str, Any]:
     """
     Convention :
-      Omega_H = a / (r_H^2 + a^2) = a / (2 M r_H)
-      kappa_+ = sqrt(M^2 - a^2) / (2 M r_+)
-      kappa_- = -sqrt(M^2 - a^2) / (2 M r_-)
+      Omega_H = a / (r_H² + a²) = a / (2 M r_H)
+      kappa_+ = sqrt(M² - a²) / (2 M r_+)
+      kappa_- = -sqrt(M² - a²) / (2 M r_-)
 
     Le signe de kappa_- dépend de la convention d'orientation des
-    vecteurs nuls. Seule sa valeur absolue est indépendante de cette
-    convention.
+    vecteurs nuls. La fonction fournit aussi sa valeur absolue.
     """
 
     if not math.isfinite(M) or M <= 0.0:
@@ -205,7 +208,6 @@ def compute_kerr_kinematics(
 
     a = chi * M
     sqrt_term = math.sqrt(M**2 - a**2)
-
     r_plus = M + sqrt_term
 
     if chi > 0.0:
@@ -257,17 +259,19 @@ def run_existing_quantum_pipeline(
     """
     Point de raccordement vers les six fichiers existants.
 
-    Le solveur réel doit retourner au minimum :
+    Pour chi > 0, le solveur doit retourner au minimum :
       q_conf_min
       q_conf_max
       q_sign_changes
       tau_eff_to_inner_margin
       reflection_transmission_ratio
 
-    Il doit utiliser un domaine radial explicite, reproductible et
-    cohérent entre les résolutions nominale et raffinée.
-    """
+    Pour chi = 0, tau_eff_to_inner_margin est non applicable, car
+    Schwarzschild ne possède pas d'horizon interne distinct.
 
+    Le solveur doit utiliser un domaine radial explicite et reproductible,
+    identique aux trois résolutions sauf pour le pas/la résolution.
+    """
     raise NotImplementedError(
         "Raccorder ici les fonctions réelles du modèle "
         "Kerr-Madelung-Bohm."
@@ -293,58 +297,88 @@ def evaluate_single_spin(
         cfg.m_azimuthal,
     )
 
-    res_nominal = solver_fn(
-        cfg,
-        chi,
-        geom,
+    has_inner_horizon = chi > 0.0
+
+    resolutions = (
         cfg.base_resolution,
-    )
-
-    res_refined = solver_fn(
-        cfg,
-        chi,
-        geom,
         cfg.base_resolution * cfg.convergence_factor,
+        cfg.base_resolution * cfg.convergence_factor**2,
     )
 
-    _validate_solver_result(res_nominal, "solveur nominal")
-    _validate_solver_result(res_refined, "solveur raffiné")
+    results: List[Dict[str, Any]] = []
 
-    convergence: Dict[str, Any] = {}
+    for resolution in resolutions:
+        result = solver_fn(
+            cfg,
+            chi,
+            geom,
+            resolution,
+        )
+        _validate_solver_result(
+            result,
+            f"solveur résolution {resolution}",
+            require_inner_horizon=has_inner_horizon,
+        )
+        results.append(result)
 
-    for key, refined_value in res_refined.items():
-        nominal_value = res_nominal.get(key)
+    continuous_observables = [
+        "q_conf_min",
+        "q_conf_max",
+        "reflection_transmission_ratio",
+    ]
 
-        if not (
-            _is_finite_number(nominal_value)
-            and _is_finite_number(refined_value)
-        ):
-            continue
+    if has_inner_horizon:
+        continuous_observables.append("tau_eff_to_inner_margin")
 
-        if key == "q_sign_changes":
-            convergence["convergence_abs_err_q_sign_changes"] = abs(
-                float(refined_value) - float(nominal_value)
-            )
-        else:
-            convergence[f"convergence_rel_err_{key}"] = (
-                _relative_difference(nominal_value, refined_value)
-            )
+    convergence_report: Dict[str, Any] = {}
 
-    tau_error = convergence.get(
-        "convergence_rel_err_tau_eff_to_inner_margin",
-        "not_computed",
+    for key in continuous_observables:
+        study = convergence_study(
+            [result[key] for result in results],
+            refinement_ratio=float(cfg.convergence_factor),
+        )
+
+        for metric, value in study.items():
+            if metric == "values":
+                continue
+            convergence_report[f"convergence_{key}_{metric}"] = value
+
+    q_sign_values = [
+        int(result["q_sign_changes"])
+        for result in results
+    ]
+    q_sign_stable = (
+        q_sign_values[0] == q_sign_values[1] == q_sign_values[2]
     )
+
+    if has_inner_horizon:
+        tau_status = convergence_report[
+            "convergence_tau_eff_to_inner_margin_convergence_status"
+        ]
+        tau_relative_error = convergence_report[
+            "convergence_tau_eff_to_inner_margin_fine_grid_relative_error_estimate"
+        ]
+    else:
+        tau_status = "not_applicable_no_schwarzschild_inner_horizon"
+        tau_relative_error = None
+
+    final_result = dict(results[-1])
+
+    if not has_inner_horizon:
+        # Ne pas laisser un solveur fournir par inadvertance une durée
+        # « jusqu'à l'horizon interne » pour Schwarzschild.
+        final_result["tau_eff_to_inner_margin"] = None
 
     return {
         **geom,
-        **res_refined,
-        **convergence,
-        "convergence_rel_err_tau": tau_error,
+        **final_result,
+        "resolutions_used": list(resolutions),
+        **convergence_report,
+        "q_sign_changes_values": q_sign_values,
+        "q_sign_changes_stable": q_sign_stable,
+        "convergence_rel_err_tau": tau_relative_error,
+        "convergence_tau_status": tau_status,
         "solver_status": "completed",
-        "resolution_nominal": cfg.base_resolution,
-        "resolution_refined": (
-            cfg.base_resolution * cfg.convergence_factor
-        ),
         "r_inner_margin": cfg.r_inner_margin,
         "r_outer_max": cfg.r_outer_max,
     }
@@ -454,7 +488,6 @@ def export_results(
     out_path.mkdir(parents=True, exist_ok=True)
 
     safe_records = [_json_safe(record) for record in records]
-
     csv_file = out_path / "spin_effect_comparison.csv"
 
     if safe_records:
@@ -521,6 +554,21 @@ def export_results(
             "choisie. Seule kappa_minus_abs est indépendante de cette "
             "convention."
         ),
+        "convergence_contract": {
+            "resolutions": "N, N*convergence_factor, N*convergence_factor²",
+            "method": "ordre observé sur trois grilles et extrapolation de Richardson",
+            "limitation": (
+                "L'ordre observé et l'estimation de Richardson supposent "
+                "un régime asymptotique et une convergence monotone. "
+                "Trois résolutions ne prouvent pas à elles seules "
+                "l'existence de ce régime."
+            ),
+            "schwarzschild_inner_horizon": (
+                "tau_eff_to_inner_margin est non applicable à chi=0, "
+                "car Schwarzschild ne possède pas d'horizon interne "
+                "distinct."
+            ),
+        },
         "epistemic_boundaries": {
             "computed_domain": (
                 "Le domaine radial effectivement calculé dépend du "
@@ -533,8 +581,6 @@ def export_results(
                 "Effet d'une rétroaction conforme sur la mass inflation.",
                 "Validité globale du rapport réflexion/transmission "
                 "en régime superradiant.",
-                "La convergence à deux résolutions ne démontre pas "
-                "une convergence asymptotique.",
             ],
         },
         "results": safe_records,
@@ -576,7 +622,6 @@ def main(
 
     final_records = attach_schwarzschild_deltas(raw_records)
     export_results(cfg, final_records)
-
     return final_records
 
 
