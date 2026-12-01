@@ -6,7 +6,7 @@
 kerr_radial.py
 ==============
 
-Version : 2.0.0
+Version : 2.0.1
 
 Paramètres analytiques de Kerr, coordonnée tortue inter-horizons,
 inversion numérique contrôlée, constante de séparation de Carter
@@ -87,11 +87,14 @@ from scipy.optimize import brentq
 # CONSTANTES NUMÉRIQUES
 # ============================================================================
 
-MODULE_VERSION = "2.0.0"
+MODULE_VERSION = "2.0.1"
 
 _FLOAT_EPS = float(np.finfo(float).eps)
 _FLOAT_TINY = float(np.finfo(float).tiny)
+_FLOAT_SUBNORMAL = float(np.nextafter(0.0, 1.0))
+
 _LOG_FLOAT_TINY = math.log(_FLOAT_TINY)
+_LOG_FLOAT_SUBNORMAL = math.log(_FLOAT_SUBNORMAL)
 _LOG_FLOAT_MAX = math.log(float(np.finfo(float).max))
 
 _MIN_BRENT_RTOL = 4.0 * _FLOAT_EPS
@@ -115,9 +118,13 @@ def _finite_float(
     """
     Convertit une entrée en float et refuse NaN et infini.
 
-    La fonction accepte les types numériques convertibles en float,
-    mais ne garantit pas la conservation d'une précision supérieure
-    à celle du type float Python.
+    Les types numériques convertibles en float sont acceptés.
+
+    Les booléens sont refusés explicitement, même si Python les
+    considère comme des sous-types de int.
+
+    La conversion en float Python ne garantit pas la conservation
+    d'une précision supérieure à celle du float64 usuel.
     """
 
     if isinstance(value, (bool, np.bool_)):
@@ -179,18 +186,15 @@ def _nonnegative_float(
     return result
 
 
-def _validate_integer(
+def _integer_value(
     value: Any,
     name: str,
-    minimum: int = 0,
 ) -> int:
     """
-    Valide un entier sans accepter silencieusement un float.
+    Valide un entier Python ou NumPy.
 
-    Les entiers NumPy sont acceptés.
-
-    Les booléens sont refusés, même s'ils sont des sous-types
-    de int en Python.
+    Les flottants entiers, comme 3.0, sont refusés.
+    Les booléens sont refusés.
     """
 
     if isinstance(value, (bool, np.bool_)):
@@ -203,7 +207,26 @@ def _validate_integer(
             f"{name} doit être un entier."
         )
 
-    result = int(value)
+    return int(value)
+
+
+def _validate_integer(
+    value: Any,
+    name: str,
+    minimum: int = 0,
+) -> int:
+    """
+    Valide un entier avec une borne inférieure.
+
+    Les entiers NumPy sont acceptés.
+
+    Les booléens et les flottants sont refusés.
+    """
+
+    result = _integer_value(
+        value,
+        name,
+    )
 
     if result < minimum:
         raise ValueError(
@@ -224,9 +247,12 @@ def _safe_exp(
 
     Si elle dépasse la capacité float64, retourne +inf.
 
-    Cette fonction ne prétend pas préserver une distance physique
-    sous le seuil de représentation : les logarithmes doivent être
-    conservés pour cette information.
+    Les valeurs sous-normales sont conservées lorsqu'elles sont
+    représentables.
+
+    Lorsque le résultat vaut zéro par sous-flux, les logarithmes
+    originaux doivent être conservés pour garder l'information
+    sur la distance à l'horizon.
     """
 
     logarithm = _finite_float(
@@ -234,13 +260,17 @@ def _safe_exp(
         "logarithm",
     )
 
-    if logarithm < _LOG_FLOAT_TINY:
+    if logarithm < _LOG_FLOAT_SUBNORMAL:
         return 0.0
 
     if logarithm > _LOG_FLOAT_MAX:
         return float("inf")
 
-    return math.exp(logarithm)
+    try:
+        return math.exp(logarithm)
+
+    except OverflowError:
+        return float("inf")
 
 
 def _logsumexp_two(
@@ -249,7 +279,13 @@ def _logsumexp_two(
 ) -> float:
     """
     Calcule log(exp(x)+exp(y)) sans exponentiation excessive.
+
+    Cette fonction est notamment utilisée par les contrôles
+    de cohérence de la transformation logistique.
     """
+
+    x = _finite_float(x, "x")
+    y = _finite_float(y, "y")
 
     maximum = max(x, y)
 
@@ -367,9 +403,8 @@ class KerrParameters:
     La classe autorise a=0 pour les propriétés géométriques
     générales.
 
-    En revanche, les méthodes de coordonnée tortue inter-horizons
-    exigent 0<a<M, car le cas a=0 ne possède pas deux horizons
-    distincts dans cette représentation.
+    Les méthodes de coordonnée tortue inter-horizons exigent
+    strictement 0<a<M.
     """
 
     M: float = 1.0
@@ -456,13 +491,25 @@ class KerrParameters:
                 "Discriminant Kerr négatif."
             )
 
+        if not math.isfinite(product):
+            raise OverflowError(
+                "Débordement du produit utilisé pour le discriminant."
+            )
+
         return float(math.sqrt(product))
 
     @property
     def r_plus(self) -> float:
         """Rayon de l'horizon externe."""
 
-        return self.M + self.discriminant
+        result = self.M + self.discriminant
+
+        if not math.isfinite(result):
+            raise OverflowError(
+                "Le rayon de l'horizon externe n'est pas représentable."
+            )
+
+        return result
 
     @property
     def r_minus(self) -> float:
@@ -483,7 +530,14 @@ class KerrParameters:
         numerator = self.a * self.a
         denominator = self.M + d
 
-        return numerator / denominator
+        result = numerator / denominator
+
+        if not math.isfinite(result):
+            raise FloatingPointError(
+                "Le rayon de l'horizon interne n'est pas fini."
+            )
+
+        return result
 
     @property
     def horizon_gap(self) -> float:
@@ -543,9 +597,6 @@ class KerrParameters:
         Magnitude positive de la gravité de surface interne.
 
         Cette propriété exige deux horizons distincts.
-
-        Pour a=0, l'horizon interne de la géométrie de Kerr
-        inter-horizons n'est pas défini dans cette représentation.
         """
 
         self._require_inter_horizon_geometry()
@@ -573,7 +624,7 @@ class KerrParameters:
     @property
     def kappa_minus_signed(self) -> float:
         """
-        Convention signée usuelle pour l'horizon interne.
+        Convention signée pour l'horizon interne.
 
         La magnitude positive est disponible dans kappa_minus.
         """
@@ -597,7 +648,14 @@ class KerrParameters:
                 "Dénominateur non positif pour omega_H_plus."
             )
 
-        return self.a / denominator
+        result = self.a / denominator
+
+        if not math.isfinite(result):
+            raise FloatingPointError(
+                "omega_H_plus non finie."
+            )
+
+        return result
 
     @property
     def omega_H_minus(self) -> float:
@@ -621,7 +679,14 @@ class KerrParameters:
                 "Dénominateur non positif pour omega_H_minus."
             )
 
-        return self.a / denominator
+        result = self.a / denominator
+
+        if not math.isfinite(result):
+            raise FloatingPointError(
+                "omega_H_minus non finie."
+            )
+
+        return result
 
     # ------------------------------------------------------------------------
     # FONCTIONS MÉTRIQUES
@@ -779,7 +844,7 @@ class KerrParameters:
         return float(result)
 
     # ------------------------------------------------------------------------
-    # COORDONNÉE TORTUE DÉRIVÉE
+    # DÉRIVÉE DE LA COORDONNÉE TORTUE
     # ------------------------------------------------------------------------
 
     def dr_star_dr(
@@ -870,14 +935,37 @@ class KerrParameters:
             log(sigmoid(z)) = z-log(1+exp(z))
             log(1-sigmoid(z)) = -log(1+exp(z))
 
-        Cette distinction est essentielle. Une utilisation incorrecte
-        de log(1+exp(z)) sur la branche z>=0 introduit une erreur
-        systématique dans les distances reconstruites.
+        CORRECTION IMPORTANTE
+        ---------------------
+
+        Sur la branche z >= 0, le terme correct est :
+
+            correction = log1p(exp(-z))
+
+            log_x = -correction
+            log_one_minus_x = -z-correction
+
+        Il ne faut pas remplacer correction par :
+
+            z + log1p(exp(-z))
+
+        Cette dernière expression introduit un terme z
+        supplémentaire et fausse les distances reconstruites
+        sur toute la branche positive.
+
+        La différence est particulièrement importante lorsque
+        z devient grand : log_eps_plus doit alors décroître
+        approximativement comme log_span-z.
         """
 
         z = _finite_float(
             z,
             "z",
+        )
+
+        log_span = _finite_float(
+            log_span,
+            "log_span",
         )
 
         if z >= 0.0:
@@ -934,6 +1022,10 @@ class KerrParameters:
             r = r_+ - eps_plus
 
         Cette stratégie limite les pertes de précision.
+
+        Si l'exponentielle sous-déborde, la distance flottante
+        peut devenir nulle. Les logarithmes restent alors la
+        représentation informative de la distance.
         """
 
         log_eps_minus = _finite_float(
@@ -964,6 +1056,11 @@ class KerrParameters:
 
             r_value = (
                 self.r_plus - eps_plus
+            )
+
+        if not math.isfinite(r_value):
+            raise FloatingPointError(
+                "La reconstruction de r a produit une valeur non finie."
             )
 
         return float(r_value)
@@ -1072,6 +1169,12 @@ class KerrParameters:
             minimum=1,
         )
 
+        if residual_tolerance is not None:
+            residual_tolerance = _positive_float(
+                residual_tolerance,
+                "residual_tolerance",
+            )
+
         span = self.horizon_gap
 
         if span <= 0.0 or not math.isfinite(span):
@@ -1089,9 +1192,21 @@ class KerrParameters:
             2.0 * self.kappa_minus
         )
 
+        if not (
+            math.isfinite(inv_2kp)
+            and math.isfinite(inv_2km)
+        ):
+            raise FloatingPointError(
+                "Coefficient logarithmique non fini."
+            )
+
         def evaluate_z(
             z: float,
         ) -> float:
+            """
+            Évalue r*(z) sans reconstruire les distances
+            par soustraction directe.
+            """
 
             log_eps_minus, log_eps_plus = (
                 self._logistic_logs(
@@ -1122,7 +1237,14 @@ class KerrParameters:
             z: float,
         ) -> float:
 
-            return evaluate_z(z) - target
+            result = evaluate_z(z) - target
+
+            if not math.isfinite(result):
+                raise FloatingPointError(
+                    f"Fonction objectif non finie pour z={z}."
+                )
+
+            return float(result)
 
         # --------------------------------------------------------------------
         # 1. Encadrement initial
@@ -1295,10 +1417,7 @@ class KerrParameters:
 
         else:
 
-            tolerance = _positive_float(
-                residual_tolerance,
-                "residual_tolerance",
-            )
+            tolerance = residual_tolerance
 
         if abs(residual) > tolerance:
             raise RuntimeError(
@@ -1412,16 +1531,10 @@ def carter_separation_constant(
         minimum=0,
     )
 
-    m = _validate_integer(
+    m = _integer_value(
         m,
         "m",
-        minimum=0,
-    ) if not isinstance(m, (int, np.integer)) or isinstance(m, (bool, np.bool_)) else int(m)
-
-    if isinstance(m, (bool, np.bool_)):
-        raise TypeError(
-            "m doit être un entier, pas un booléen."
-        )
+    )
 
     if abs(m) > l:
         raise ValueError(
@@ -1716,8 +1829,8 @@ def radial_diagnostics(
         - la constante de Carter approximative.
 
     Pour a=0, les propriétés géométriques externes restent
-    accessibles, mais le diagnostic inter-horizons est refusé,
-    car kappa_minus n'est pas défini dans cette représentation.
+    accessibles, mais le diagnostic inter-horizons rapporte
+    explicitement l'absence de second horizon distinct.
     """
 
     if not isinstance(
@@ -1736,6 +1849,11 @@ def radial_diagnostics(
     mu = _nonnegative_float(
         mu,
         "mu",
+    )
+
+    m = _integer_value(
+        m,
+        "m",
     )
 
     # ------------------------------------------------------------------------
@@ -1873,7 +1991,7 @@ def tortoise_roundtrip_diagnostics(
             dtype=float,
         )
 
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise TypeError(
             "radii doit être convertible en tableau numérique."
         ) from exc
@@ -1936,6 +2054,7 @@ def tortoise_roundtrip_diagnostics(
             ArithmeticError,
             RuntimeError,
             FloatingPointError,
+            OverflowError,
         ):
             excluded += 1
 
@@ -2019,13 +2138,15 @@ def tortoise_monotonicity_diagnostics(
             "params doit être une instance de KerrParameters."
         )
 
+    params._require_inter_horizon_geometry()
+
     try:
         values = np.asarray(
             radii,
             dtype=float,
         )
 
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise TypeError(
             "radii doit être convertible en tableau numérique."
         ) from exc
@@ -2161,7 +2282,19 @@ def _self_check() -> Dict[str, Any]:
         parameters.horizon_gap
     )
 
-    for z in (-100.0, -8.0, -1.0, 0.0, 1.0, 8.0, 100.0):
+    logistic_test_values = (
+        -700.0,
+        -100.0,
+        -8.0,
+        -1.0,
+        0.0,
+        1.0,
+        8.0,
+        100.0,
+        700.0,
+    )
+
+    for z in logistic_test_values:
 
         log_minus, log_plus = (
             parameters._logistic_logs(
@@ -2196,6 +2329,53 @@ def _self_check() -> Dict[str, Any]:
             rel_tol=1e-12,
             abs_tol=1e-12,
         )
+
+    # ------------------------------------------------------------------------
+    # Vérification explicite de la branche positive
+    # ------------------------------------------------------------------------
+
+    positive_branch_ok = True
+
+    for z in (1.0, 8.0, 100.0, 700.0):
+
+        log_minus, log_plus = (
+            parameters._logistic_logs(
+                z,
+                log_span,
+            )
+        )
+
+        expected_correction = math.log1p(
+            math.exp(-z)
+        )
+
+        expected_log_minus = (
+            log_span - expected_correction
+        )
+
+        expected_log_plus = (
+            log_span - z - expected_correction
+        )
+
+        positive_branch_ok = (
+            positive_branch_ok
+            and math.isclose(
+                log_minus,
+                expected_log_minus,
+                rel_tol=1e-12,
+                abs_tol=1e-12,
+            )
+            and math.isclose(
+                log_plus,
+                expected_log_plus,
+                rel_tol=1e-12,
+                abs_tol=1e-12,
+            )
+        )
+
+    checks["positive_logistic_branch_formula"] = bool(
+        positive_branch_ok
+    )
 
     # ------------------------------------------------------------------------
     # Vérification de l'aller-retour
@@ -2235,6 +2415,26 @@ def _self_check() -> Dict[str, Any]:
     checks["roundtrip_accuracy"] = (
         max_roundtrip_error
         <= 1e-9 * max(1.0, parameters.M)
+    )
+
+    # ------------------------------------------------------------------------
+    # Vérification des branches asymptotiques
+    # ------------------------------------------------------------------------
+
+    inner_inverse = parameters.r_from_r_star_detailed(
+        30.0
+    )
+
+    outer_inverse = parameters.r_from_r_star_detailed(
+        -30.0
+    )
+
+    checks["positive_rstar_inner_branch"] = (
+        inner_inverse.branch == "inner_horizon_asymptotic"
+    )
+
+    checks["negative_rstar_outer_branch"] = (
+        outer_inverse.branch == "outer_horizon_asymptotic"
     )
 
     # ------------------------------------------------------------------------
