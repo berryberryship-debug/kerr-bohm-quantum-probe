@@ -4,72 +4,67 @@
 
 """
 experiment_cauchy_slope.py
+==========================
 
-Étude de sensibilité de l'exposant estimé de divergence de Cauchy.
+Version : 1.1.0
 
-Objectifs
----------
-1. Étudier la dépendance de l'exposant estimé au spin a.
-2. Étudier la dépendance à la borne radiale r_star_max.
-3. Étudier la dépendance à la fraction de queue utilisée pour l'ajustement.
-4. Enregistrer les diagnostics numériques de chaque intégration.
-5. Conserver les échecs dans les résultats, sans interrompre toute l'expérience.
-6. Exporter les résultats en CSV et les métadonnées en JSON.
+Expérience numérique :
+    Sensibilité de l'estimation de la pente de divergence de Cauchy
+    en fonction du spin de Kerr, de l'extension radiale et de la
+    fraction de queue utilisée pour l'ajustement.
 
-Dépendances du projet
----------------------
-- numpy
-- kerr_radial.py
-- integrate_modes.py
+Dépendances internes :
+    - kerr_radial.py
+    - integrate_modes.py
 
-Dépendances standard
---------------------
-- argparse
-- csv
-- json
-- logging
-- pathlib
-- dataclasses
-- datetime
-- math
-- os
-- platform
-- sys
-- traceback
+Dépendances externes :
+    - numpy
+    - scipy
 
-IMPORTANT
----------
-Ce programme mesure la sensibilité numérique de l'estimateur
-estimate_cauchy_divergence_slope().
+Convention du spin :
+    chi = a / M
 
-Il ne démontre pas, à lui seul, l'existence d'une loi asymptotique
-de puissance ni la validité physique de l'exposant obtenu.
+    Le paramètre transmis à KerrParameters est donc :
+        a_kerr = chi * M
 
-Un R² élevé ne constitue pas une preuve d'asymptoticité.
+Protocole par défaut :
+    chi = 0.50 : r*_max = 10, 20, 35
+    chi = 0.90 : r*_max = 35, 100, 200
+    chi = 0.99 : r*_max = 35, 100, 200, 400
 
-Les résultats doivent être interprétés conjointement avec :
-- la dérive du Wronskien ;
-- le nombre de points retenus dans l'ajustement ;
-- la stabilité de l'exposant selon tail_fraction ;
-- la stabilité de l'exposant selon r_star_max ;
-- la stabilité de l'exposant selon la résolution.
+    Fractions de queue :
+        0.20
+        0.05
 
-Aucune fonction physique de integrate_modes.py n'est redéfinie ici.
+Limites méthodologiques :
+    - Une pente ajustée n'établit pas à elle seule une loi asymptotique.
+    - Un R² élevé ne constitue pas une validation physique.
+    - Une variation de r*_max ne constitue pas une étude de convergence
+      en résolution.
+    - La dérive du Wronskien est rapportée sans seuil universel arbitraire.
+    - La validité physique du modèle radial doit être auditée séparément.
+    - Les diagnostics de profil ne sont pas assimilés à des preuves
+      de régularité ou de singularité de l'espace-temps.
+
+Ce script orchestre les fonctions scientifiques existantes.
+Il ne remplace ni l'équation radiale ni le modèle de Kerr.
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import logging
 import math
 import os
 import platform
 import sys
+import time
 import traceback
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -86,14 +81,18 @@ from integrate_modes import (
 
 
 # ============================================================================
-# VERSION ET CONFIGURATION
+# CONSTANTES
 # ============================================================================
 
-SCRIPT_VERSION = "1.0.0"
+SCRIPT_VERSION = "1.1.0"
+
+CSV_FILENAME = "cauchy_slope_results.csv"
+JSON_FILENAME = "cauchy_slope_metadata.json"
+LOG_FILENAME = "cauchy_slope_experiment.log"
 
 DEFAULT_SPIN_CASES = (
-    (0.5, (10.0, 20.0, 35.0)),
-    (0.9, (35.0, 100.0, 200.0)),
+    (0.50, (10.0, 20.0, 35.0)),
+    (0.90, (35.0, 100.0, 200.0)),
     (0.99, (35.0, 100.0, 200.0, 400.0)),
 )
 
@@ -101,22 +100,36 @@ DEFAULT_TAIL_FRACTIONS = (0.20, 0.05)
 
 DEFAULT_R_STAR_MIN = -35.0
 DEFAULT_POINTS_PER_UNIT = 40.0
+DEFAULT_MASS = 1.0
 
-CSV_FILENAME = "cauchy_slope_results.csv"
-JSON_FILENAME = "cauchy_slope_metadata.json"
-LOG_FILENAME = "cauchy_slope_experiment.log"
+MIN_NUM_POINTS = 20
+
+FLOAT_EPSILON = np.finfo(float).eps
 
 
 # ============================================================================
-# CONFIGURATION IMMUTABLE
+# CONFIGURATION
 # ============================================================================
 
 @dataclass(frozen=True)
 class ExperimentConfig:
     """
-    Paramètres globaux de l'expérience.
+    Configuration immuable de l'expérience.
 
-    Les valeurs par défaut reproduisent le protocole initial.
+    spin_cases :
+        Couples (chi, r_star_max_values).
+
+    tail_fractions :
+        Fractions transmises à estimate_cauchy_divergence_slope.
+
+    overwrite :
+        Autorise ou interdit le remplacement des fichiers de sortie.
+
+    fail_fast :
+        Arrête l'expérience au premier cas échoué.
+
+    save_tracebacks :
+        Conserve les tracebacks des erreurs dans les enregistrements.
     """
 
     spin_cases: Tuple[
@@ -129,7 +142,7 @@ class ExperimentConfig:
 
     points_per_unit: float = DEFAULT_POINTS_PER_UNIT
 
-    mass: float = 1.0
+    mass: float = DEFAULT_MASS
 
     output_dir: Path = Path("results_cauchy_slope")
 
@@ -139,780 +152,325 @@ class ExperimentConfig:
 
     save_tracebacks: bool = True
 
-    @property
-    def total_cases(self) -> int:
-        return sum(
-            len(rmax_values) * len(self.tail_fractions)
-            for _, rmax_values in self.spin_cases
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "output_dir",
+            Path(self.output_dir),
         )
 
 
 # ============================================================================
-# VALIDATION
-# ============================================================================
-
-def validate_config(config: ExperimentConfig) -> None:
-    """
-    Vérifie la cohérence des paramètres avant toute intégration.
-    """
-
-    if not isinstance(config, ExperimentConfig):
-        raise TypeError("config doit être une instance d'ExperimentConfig.")
-
-    if not math.isfinite(config.mass) or config.mass <= 0:
-        raise ValueError("La masse doit être finie et strictement positive.")
-
-    if not math.isfinite(config.r_star_min):
-        raise ValueError("r_star_min doit être fini.")
-
-    if not math.isfinite(config.points_per_unit):
-        raise ValueError("points_per_unit doit être fini.")
-
-    if config.points_per_unit <= 0:
-        raise ValueError("points_per_unit doit être strictement positif.")
-
-    if not config.spin_cases:
-        raise ValueError("La configuration ne contient aucun cas de spin.")
-
-    if not config.tail_fractions:
-        raise ValueError("Aucune fraction de queue n'a été définie.")
-
-    for tail in config.tail_fractions:
-        if not math.isfinite(tail):
-            raise ValueError("Une fraction de queue n'est pas finie.")
-
-        if not 0.0 < tail <= 1.0:
-            raise ValueError(
-                f"Fraction de queue invalide : {tail}. "
-                "La valeur doit appartenir à ]0, 1]."
-            )
-
-    for spin, rmax_values in config.spin_cases:
-
-        if not math.isfinite(spin):
-            raise ValueError(f"Spin non fini : {spin}")
-
-        if not 0.0 < spin < 1.0:
-            raise ValueError(
-                f"Spin invalide : {spin}. "
-                "Ce protocole inter-horizon exige 0 < a/M < 1."
-            )
-
-        if not rmax_values:
-            raise ValueError(
-                f"Aucune borne radiale pour le spin {spin}."
-            )
-
-        for rmax in rmax_values:
-
-            if not math.isfinite(rmax):
-                raise ValueError(
-                    f"Borne radiale non finie pour a={spin}."
-                )
-
-            if rmax <= config.r_star_min:
-                raise ValueError(
-                    f"r_star_max={rmax} doit être supérieur "
-                    f"à r_star_min={config.r_star_min}."
-                )
-
-            interval = rmax - config.r_star_min
-
-            estimated_points = int(
-                config.points_per_unit * interval
-            )
-
-            if estimated_points < 20:
-                raise ValueError(
-                    "La résolution calculée est inférieure à 20 points "
-                    f"pour a={spin}, r_star_max={rmax}."
-                )
-
-    if not isinstance(config.output_dir, Path):
-        raise TypeError("output_dir doit être un objet pathlib.Path.")
-
-
-# ============================================================================
-# JOURNALISATION
-# ============================================================================
-
-def configure_logging(output_dir: Path) -> logging.Logger:
-    """
-    Configure une journalisation simultanée dans la console et dans un fichier.
-    """
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    logger = logging.getLogger("cauchy_slope_experiment")
-    logger.setLevel(logging.DEBUG)
-    logger.handlers.clear()
-    logger.propagate = False
-
-    formatter = logging.Formatter(
-        "%(asctime)s | %(levelname)-8s | %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
-
-    console_handler = logging.StreamHandler(sys.stdout)
-    console_handler.setLevel(logging.INFO)
-    console_handler.setFormatter(formatter)
-
-    file_handler = logging.FileHandler(
-        output_dir / LOG_FILENAME,
-        mode="w",
-        encoding="utf-8",
-    )
-    file_handler.setLevel(logging.DEBUG)
-    file_handler.setFormatter(formatter)
-
-    logger.addHandler(console_handler)
-    logger.addHandler(file_handler)
-
-    return logger
-
-
-# ============================================================================
-# STRUCTURE DES RÉSULTATS
+# ENREGISTREMENT D'UN CAS
 # ============================================================================
 
 @dataclass
 class ExperimentRecord:
-    """
-    Enregistrement d'un ajustement individuel.
+    """Résultat détaillé d'une combinaison de paramètres."""
 
-    Un enregistrement est créé même lorsque l'intégration ou l'ajustement
-    échoue. Les champs non disponibles restent None.
-    """
-
-    spin: float
+    spin_ratio: float
+    a_kerr: float
     mass: float
     r_star_min: float
     r_star_max: float
-
     tail_fraction: float
 
-    num_points_requested: Optional[int] = None
+    requested_num_points: Optional[int] = None
+    actual_num_points: Optional[int] = None
 
-    eps_minus_final: Optional[float] = None
+    slope: Optional[float] = None
+    r2: Optional[float] = None
+    n_points: Optional[int] = None
+
+    eps_minus_endpoint: Optional[float] = None
 
     wronskian_drift: Optional[float] = None
 
-    slope: Optional[float] = None
+    q_min: Optional[float] = None
+    q_max: Optional[float] = None
+    q_finite_count: Optional[int] = None
+    q_nonfinite_count: Optional[int] = None
 
-    r2: Optional[float] = None
+    profile_diagnostics: Optional[Dict[str, Any]] = None
+    fit_diagnostics: Optional[Dict[str, Any]] = None
 
-    n_points: Optional[int] = None
+    elapsed_seconds: Optional[float] = None
 
-    fit_success: bool = False
-
-    integration_success: bool = False
-
-    profile_success: bool = False
-
-    status: str = "not_started"
-
-    error_stage: Optional[str] = None
-
+    status: str = "pending"
     error_type: Optional[str] = None
-
     error_message: Optional[str] = None
-
     traceback_text: Optional[str] = None
 
-    execution_seconds: Optional[float] = None
+    timestamp_utc: str = field(
+        default_factory=lambda: datetime.now(
+            timezone.utc
+        ).isoformat()
+    )
 
 
 # ============================================================================
-# OUTILS DE VALIDATION DES VALEURS
+# VALIDATION GÉNÉRALE
 # ============================================================================
 
-def safe_float(value: Any) -> Optional[float]:
-    """
-    Convertit une valeur en float si elle est exploitable.
-
-    Les valeurs NaN et infinies sont converties en None pour les exports.
-    """
+def require_finite(
+    name: str,
+    value: Any,
+) -> float:
+    """Convertit une valeur en float et exige sa finitude."""
 
     try:
         result = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(
+            f"{name} doit être une valeur numérique."
+        ) from exc
 
     if not math.isfinite(result):
-        return None
+        raise ValueError(
+            f"{name} doit être fini. Valeur reçue : {value!r}"
+        )
 
     return result
 
 
-def safe_int(value: Any) -> Optional[int]:
+def require_positive(
+    name: str,
+    value: Any,
+) -> float:
+    result = require_finite(name, value)
+
+    if result <= 0.0:
+        raise ValueError(
+            f"{name} doit être strictement positif."
+        )
+
+    return result
+
+
+def require_integer(
+    name: str,
+    value: Any,
+    minimum: int = 1,
+) -> int:
     """
-    Convertit une valeur numérique finie en entier.
+    Valide un entier sans tronquer silencieusement les flottants.
+
+    3.0 est accepté.
+    3.7 est refusé.
+    True et False sont refusés.
     """
+
+    if isinstance(value, bool):
+        raise ValueError(
+            f"{name} doit être un entier, pas un booléen."
+        )
 
     try:
         numeric = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(
+            f"{name} doit être un entier."
+        ) from exc
 
     if not math.isfinite(numeric):
-        return None
-
-    return int(numeric)
-
-
-def validate_estimator_result(result: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Vérifie la structure minimale attendue de l'estimateur.
-
-    Les valeurs numériques sont conservées uniquement si elles sont finies.
-    """
-
-    if not isinstance(result, dict):
-        raise TypeError(
-            "L'estimateur doit retourner un dictionnaire."
-        )
-
-    required = ("slope", "r2", "n_points")
-
-    missing = [
-        key for key in required
-        if key not in result
-    ]
-
-    if missing:
-        raise KeyError(
-            "Clés absentes dans le résultat de l'estimateur : "
-            + ", ".join(missing)
-        )
-
-    slope = safe_float(result["slope"])
-    r2 = safe_float(result["r2"])
-    n_points = safe_int(result["n_points"])
-
-    if slope is None:
-        raise ValueError("L'exposant estimé n'est pas fini.")
-
-    if r2 is None:
-        raise ValueError("Le coefficient R² n'est pas fini.")
-
-    if n_points is None or n_points < 2:
         raise ValueError(
-            "Le nombre de points de l'ajustement est insuffisant."
+            f"{name} doit être fini."
         )
 
-    return {
-        "slope": slope,
-        "r2": r2,
-        "n_points": n_points,
-    }
+    if not numeric.is_integer():
+        raise ValueError(
+            f"{name} doit être entier, sans troncature : {value!r}"
+        )
+
+    result = int(numeric)
+
+    if result < minimum:
+        raise ValueError(
+            f"{name} doit être supérieur ou égal à {minimum}."
+        )
+
+    return result
 
 
-# ============================================================================
-# EXÉCUTION D'UN AJUSTEMENT INDIVIDUEL
-# ============================================================================
-
-def run_single_case(
-    spin: float,
-    r_star_max: float,
-    tail_fraction: float,
+def validate_config(
     config: ExperimentConfig,
-    logger: logging.Logger,
-) -> ExperimentRecord:
-    """
-    Exécute une intégration et un ajustement pour un cas donné.
-
-    Les étapes sont séparées afin de conserver le diagnostic exact
-    d'un éventuel échec.
-    """
-
-    import time
-
-    start_time = time.perf_counter()
-
-    interval = r_star_max - config.r_star_min
-
-    num_points = max(
-        20,
-        int(config.points_per_unit * interval),
-    )
-
-    record = ExperimentRecord(
-        spin=float(spin),
-        mass=float(config.mass),
-        r_star_min=float(config.r_star_min),
-        r_star_max=float(r_star_max),
-        tail_fraction=float(tail_fraction),
-        num_points_requested=num_points,
-    )
-
-    logger.info(
-        "Début | a=%.4f | r*max=%.4f | tail=%.4f | N=%d",
-        spin,
-        r_star_max,
-        tail_fraction,
-        num_points,
-    )
-
-    try:
-
-        # --------------------------------------------------------------------
-        # ÉTAPE 1 : INTÉGRATION RADIALE
-        # --------------------------------------------------------------------
-
-        try:
-            params = KerrParameters(
-                config.mass,
-                spin,
-            )
-
-            res = integrate_carter_radial(
-                params,
-                r_star_min=config.r_star_min,
-                r_star_max=float(r_star_max),
-                num_points=num_points,
-            )
-
-            record.integration_success = True
-            record.status = "integration_success"
-
-        except Exception as exc:
-
-            record.status = "integration_failed"
-            record.error_stage = "integration"
-            record.error_type = type(exc).__name__
-            record.error_message = str(exc)
-
-            if config.save_tracebacks:
-                record.traceback_text = traceback.format_exc()
-
-            logger.exception(
-                "Échec intégration | a=%.4f | r*max=%.4f",
-                spin,
-                r_star_max,
-            )
-
-            return record
-
-        # --------------------------------------------------------------------
-        # ÉTAPE 2 : DIAGNOSTICS DE L'INTÉGRATION
-        # --------------------------------------------------------------------
-
-        try:
-
-            eps_grid = np.asarray(
-                res.eps_minus_grid,
-                dtype=float,
-            )
-
-            if eps_grid.ndim != 1 or eps_grid.size == 0:
-                raise ValueError(
-                    "eps_minus_grid est vide ou de dimension incorrecte."
-                )
-
-            if not np.all(np.isfinite(eps_grid)):
-                raise ValueError(
-                    "eps_minus_grid contient des valeurs non finies."
-                )
-
-            record.eps_minus_final = safe_float(
-                eps_grid[-1]
-            )
-
-            record.wronskian_drift = safe_float(
-                res.wronskian_drift
-            )
-
-            if record.wronskian_drift is None:
-                logger.warning(
-                    "Dérive du Wronskien non exploitable | a=%.4f",
-                    spin,
-                )
-
-            if record.eps_minus_final is not None:
-                logger.info(
-                    "Diagnostic | eps_minus_final=%.6e | drift=%s",
-                    record.eps_minus_final,
-                    record.wronskian_drift,
-                )
-
-        except Exception as exc:
-
-            record.status = "diagnostic_failed"
-            record.error_stage = "integration_diagnostics"
-            record.error_type = type(exc).__name__
-            record.error_message = str(exc)
-
-            if config.save_tracebacks:
-                record.traceback_text = traceback.format_exc()
-
-            logger.exception(
-                "Échec des diagnostics d'intégration."
-            )
-
-            return record
-
-        # --------------------------------------------------------------------
-        # ÉTAPE 3 : PROFIL DU FACTEUR CONFORME
-        # --------------------------------------------------------------------
-
-        try:
-
-            q, q_diagnostics = compute_conformal_factor_profile(res)
-
-            q_array = np.asarray(q, dtype=float)
-
-            if q_array.ndim != 1:
-                raise ValueError(
-                    "Le profil conforme doit être un tableau unidimensionnel."
-                )
-
-            if q_array.size == 0:
-                raise ValueError(
-                    "Le profil conforme est vide."
-                )
-
-            if not np.any(np.isfinite(q_array)):
-                raise ValueError(
-                    "Le profil conforme ne contient aucune valeur finie."
-                )
-
-            record.profile_success = True
-            record.status = "profile_success"
-
-            logger.info(
-                "Profil conforme calculé | nombre de points=%d",
-                q_array.size,
-            )
-
-        except Exception as exc:
-
-            record.status = "profile_failed"
-            record.error_stage = "conformal_profile"
-            record.error_type = type(exc).__name__
-            record.error_message = str(exc)
-
-            if config.save_tracebacks:
-                record.traceback_text = traceback.format_exc()
-
-            logger.exception(
-                "Échec du calcul du profil conforme."
-            )
-
-            return record
-
-        # --------------------------------------------------------------------
-        # ÉTAPE 4 : ESTIMATION DE LA DIVERGENCE
-        # --------------------------------------------------------------------
-
-        try:
-
-            raw_fit = estimate_cauchy_divergence_slope(
-                res,
-                q,
-                tail_fraction=tail_fraction,
-            )
-
-            fit = validate_estimator_result(raw_fit)
-
-            record.slope = fit["slope"]
-            record.r2 = fit["r2"]
-            record.n_points = fit["n_points"]
-
-            record.fit_success = True
-            record.status = "success"
-
-            logger.info(
-                "Ajustement | slope=%+.6f | R²=%.6f | n=%d",
-                record.slope,
-                record.r2,
-                record.n_points,
-            )
-
-        except Exception as exc:
-
-            record.status = "fit_failed"
-            record.error_stage = "slope_estimation"
-            record.error_type = type(exc).__name__
-            record.error_message = str(exc)
-
-            if config.save_tracebacks:
-                record.traceback_text = traceback.format_exc()
-
-            logger.exception(
-                "Échec de l'estimation de la pente."
-            )
-
-            return record
-
-        return record
-
-    finally:
-
-        record.execution_seconds = (
-            time.perf_counter() - start_time
-        )
-
-        logger.info(
-            "Fin | a=%.4f | r*max=%.4f | tail=%.4f | "
-            "status=%s | durée=%.3fs",
-            spin,
-            r_star_max,
-            tail_fraction,
-            record.status,
-            record.execution_seconds,
-        )
-
-
-# ============================================================================
-# EXÉCUTION COMPLÈTE
-# ============================================================================
-
-def run_experiment(
-    config: ExperimentConfig,
-    logger: logging.Logger,
-) -> List[ExperimentRecord]:
-    """
-    Exécute tous les cas prévus.
-
-    Un échec individuel ne bloque pas les autres cas, sauf si fail_fast=True.
-    """
-
-    validate_config(config)
-
-    records: List[ExperimentRecord] = []
-
-    logger.info("=" * 78)
-    logger.info("DÉBUT DE L'EXPÉRIENCE DE DIVERGENCE DE CAUCHY")
-    logger.info("Version : %s", SCRIPT_VERSION)
-    logger.info("Nombre de cas prévus : %d", config.total_cases)
-    logger.info("=" * 78)
-
-    case_index = 0
-
-    for spin, rmax_values in config.spin_cases:
-
-        for rmax in rmax_values:
-
-            for tail in config.tail_fractions:
-
-                case_index += 1
-
-                logger.info(
-                    "Cas %d/%d",
-                    case_index,
-                    config.total_cases,
-                )
-
-                record = run_single_case(
-                    spin=spin,
-                    r_star_max=rmax,
-                    tail_fraction=tail,
-                    config=config,
-                    logger=logger,
-                )
-
-                records.append(record)
-
-                if (
-                    config.fail_fast
-                    and record.status != "success"
-                ):
-                    logger.error(
-                        "Arrêt anticipé demandé après l'échec du cas %d.",
-                        case_index,
-                    )
-
-                    return records
-
-    logger.info(
-        "Expérience terminée : %d enregistrements.",
-        len(records),
-    )
-
-    return records
-
-
-# ============================================================================
-# STATISTIQUES DE SYNTHÈSE
-# ============================================================================
-
-def build_summary(
-    records: Sequence[ExperimentRecord],
-) -> Dict[str, Any]:
-    """
-    Produit un résumé des résultats.
-
-    La synthèse ne remplace pas les enregistrements individuels.
-    """
-
-    total = len(records)
-
-    successful = [
-        r for r in records
-        if r.status == "success"
-    ]
-
-    failed = [
-        r for r in records
-        if r.status != "success"
-    ]
-
-    slopes = [
-        r.slope
-        for r in successful
-        if r.slope is not None
-    ]
-
-    r2_values = [
-        r.r2
-        for r in successful
-        if r.r2 is not None
-    ]
-
-    drift_values = [
-        r.wronskian_drift
-        for r in records
-        if r.wronskian_drift is not None
-    ]
-
-    status_counts: Dict[str, int] = {}
-
-    for record in records:
-        status_counts[record.status] = (
-            status_counts.get(record.status, 0) + 1
-        )
-
-    summary: Dict[str, Any] = {
-        "total_cases": total,
-        "successful_cases": len(successful),
-        "failed_cases": len(failed),
-        "success_rate": (
-            len(successful) / total
-            if total > 0
-            else None
-        ),
-        "status_counts": status_counts,
-        "slope_statistics": None,
-        "r2_statistics": None,
-        "wronskian_drift_statistics": None,
-    }
-
-    if slopes:
-        summary["slope_statistics"] = {
-            "count": len(slopes),
-            "minimum": float(np.min(slopes)),
-            "maximum": float(np.max(slopes)),
-            "mean": float(np.mean(slopes)),
-            "standard_deviation": float(np.std(slopes)),
-        }
-
-    if r2_values:
-        summary["r2_statistics"] = {
-            "count": len(r2_values),
-            "minimum": float(np.min(r2_values)),
-            "maximum": float(np.max(r2_values)),
-            "mean": float(np.mean(r2_values)),
-        }
-
-    if drift_values:
-        summary["wronskian_drift_statistics"] = {
-            "count": len(drift_values),
-            "minimum": float(np.min(drift_values)),
-            "maximum": float(np.max(drift_values)),
-            "mean": float(np.mean(drift_values)),
-        }
-
-    return summary
-
-
-# ============================================================================
-# EXPORT CSV
-# ============================================================================
-
-def export_csv(
-    records: Sequence[ExperimentRecord],
-    destination: Path,
 ) -> None:
-    """
-    Exporte les résultats dans un CSV.
+    """Valide intégralement la configuration."""
 
-    L'écriture passe par un fichier temporaire afin d'éviter de laisser
-    un fichier final partiellement écrit en cas d'interruption.
-    """
-
-    destination.parent.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
-    temporary = destination.with_suffix(
-        destination.suffix + ".tmp"
-    )
-
-    rows = [
-        asdict(record)
-        for record in records
-    ]
-
-    if rows:
-        fieldnames = list(rows[0].keys())
-    else:
-        fieldnames = list(
-            ExperimentRecord(
-                spin=0.0,
-                mass=1.0,
-                r_star_min=0.0,
-                r_star_max=1.0,
-                tail_fraction=0.2,
-            ).__dict__.keys()
+    if not isinstance(config, ExperimentConfig):
+        raise TypeError(
+            "config doit être une instance d'ExperimentConfig."
         )
 
-    try:
+    mass = require_positive(
+        "mass",
+        config.mass,
+    )
 
-        with temporary.open(
-            "w",
-            newline="",
-            encoding="utf-8",
-        ) as handle:
+    r_star_min = require_finite(
+        "r_star_min",
+        config.r_star_min,
+    )
 
-            writer = csv.DictWriter(
-                handle,
-                fieldnames=fieldnames,
-                extrasaction="raise",
+    points_per_unit = require_positive(
+        "points_per_unit",
+        config.points_per_unit,
+    )
+
+    if not isinstance(config.spin_cases, (tuple, list)):
+        raise TypeError(
+            "spin_cases doit être une séquence."
+        )
+
+    if len(config.spin_cases) == 0:
+        raise ValueError(
+            "spin_cases ne peut pas être vide."
+        )
+
+    seen_spins = set()
+
+    for case_index, case in enumerate(config.spin_cases):
+
+        if not isinstance(case, (tuple, list)) or len(case) != 2:
+            raise ValueError(
+                f"spin_cases[{case_index}] doit contenir "
+                "(chi, r_star_max_values)."
             )
 
-            writer.writeheader()
-
-            for row in rows:
-                writer.writerow(row)
-
-            handle.flush()
-            os.fsync(handle.fileno())
-
-        os.replace(
-            temporary,
-            destination,
+        chi = require_finite(
+            f"spin_cases[{case_index}].chi",
+            case[0],
         )
 
-    except Exception:
+        if not 0.0 < chi < 1.0:
+            raise ValueError(
+                f"Le spin chi={chi} doit vérifier 0 < chi < 1 "
+                "pour cette expérience inter-horizons."
+            )
 
-        if temporary.exists():
-            temporary.unlink()
+        if chi in seen_spins:
+            raise ValueError(
+                f"Spin dupliqué : chi={chi}."
+            )
 
-        raise
+        seen_spins.add(chi)
+
+        radial_values = case[1]
+
+        if not isinstance(radial_values, (tuple, list)):
+            raise TypeError(
+                f"Les extensions radiales du cas {case_index} "
+                "doivent former une séquence."
+            )
+
+        if len(radial_values) == 0:
+            raise ValueError(
+                f"Aucune extension radiale pour chi={chi}."
+            )
+
+        seen_radial_values = set()
+
+        for radial_index, radial_value in enumerate(radial_values):
+
+            rmax = require_finite(
+                f"r_star_max[{case_index},{radial_index}]",
+                radial_value,
+            )
+
+            if rmax <= r_star_min:
+                raise ValueError(
+                    f"r_star_max={rmax} doit être supérieur "
+                    f"à r_star_min={r_star_min}."
+                )
+
+            if rmax in seen_radial_values:
+                raise ValueError(
+                    f"Extension radiale dupliquée pour chi={chi} : "
+                    f"{rmax}."
+                )
+
+            seen_radial_values.add(rmax)
+
+            interval = rmax - r_star_min
+
+            requested_points = int(
+                math.ceil(points_per_unit * interval)
+            )
+
+            if requested_points < MIN_NUM_POINTS:
+                raise ValueError(
+                    f"Résolution insuffisante pour chi={chi}, "
+                    f"r_star_max={rmax} : {requested_points} points."
+                )
+
+    if not isinstance(config.tail_fractions, (tuple, list)):
+        raise TypeError(
+            "tail_fractions doit être une séquence."
+        )
+
+    if len(config.tail_fractions) == 0:
+        raise ValueError(
+            "tail_fractions ne peut pas être vide."
+        )
+
+    seen_tails = set()
+
+    for index, tail in enumerate(config.tail_fractions):
+
+        value = require_finite(
+            f"tail_fractions[{index}]",
+            tail,
+        )
+
+        if not 0.0 < value <= 1.0:
+            raise ValueError(
+                f"La fraction de queue doit vérifier 0 < f <= 1. "
+                f"Valeur reçue : {value}."
+            )
+
+        if value in seen_tails:
+            raise ValueError(
+                f"Fraction de queue dupliquée : {value}."
+            )
+
+        seen_tails.add(value)
+
+    if not isinstance(config.output_dir, Path):
+        raise TypeError(
+            "output_dir doit être un objet pathlib.Path."
+        )
+
+    if not isinstance(config.overwrite, bool):
+        raise TypeError(
+            "overwrite doit être booléen."
+        )
+
+    if not isinstance(config.fail_fast, bool):
+        raise TypeError(
+            "fail_fast doit être booléen."
+        )
+
+    if not isinstance(config.save_tracebacks, bool):
+        raise TypeError(
+            "save_tracebacks doit être booléen."
+        )
+
+    # Validation explicite de la masse et de la convention du spin.
+    for chi, _ in config.spin_cases:
+        a_kerr = chi * mass
+
+        if not 0.0 < a_kerr < mass:
+            raise ValueError(
+                f"Paramètre Kerr invalide : a={a_kerr}, M={mass}."
+            )
 
 
 # ============================================================================
-# EXPORT JSON
+# OUTILS DE SÉRIALISATION
 # ============================================================================
 
 def json_safe(value: Any) -> Any:
-    """
-    Convertit récursivement les objets en valeurs sérialisables JSON.
-    """
-
-    if isinstance(value, Path):
-        return str(value)
+    """Convertit les objets numériques et structures usuelles en JSON."""
 
     if isinstance(value, dict):
         return {
@@ -926,22 +484,995 @@ def json_safe(value: Any) -> Any:
             for item in value
         ]
 
+    if isinstance(value, np.ndarray):
+        return json_safe(value.tolist())
+
     if isinstance(value, np.generic):
         return json_safe(value.item())
 
+    if isinstance(value, Path):
+        return str(value)
+
     if isinstance(value, float):
-        return value if math.isfinite(value) else None
+        if not math.isfinite(value):
+            return None
 
-    return value
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+
+    if hasattr(value, "__dataclass_fields__"):
+        return json_safe(asdict(value))
+
+    return repr(value)
 
 
-def export_metadata(
-    config: ExperimentConfig,
-    records: Sequence[ExperimentRecord],
-    destination: Path,
+def optional_finite_float(
+    value: Any,
+) -> Optional[float]:
+    """Retourne None pour une valeur absente ou non finie."""
+
+    if value is None:
+        return None
+
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+    if not math.isfinite(result):
+        return None
+
+    return result
+
+
+def safe_array(
+    name: str,
+    value: Any,
+) -> np.ndarray:
+    """Convertit un objet en tableau numérique unidimensionnel."""
+
+    try:
+        array = np.asarray(
+            value,
+            dtype=float,
+        )
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"{name} ne peut pas être converti en tableau numérique."
+        ) from exc
+
+    if array.ndim != 1:
+        raise ValueError(
+            f"{name} doit être un tableau unidimensionnel. "
+            f"Dimension reçue : {array.ndim}."
+        )
+
+    if array.size == 0:
+        raise ValueError(
+            f"{name} ne peut pas être vide."
+        )
+
+    return array
+
+
+def validate_diagnostic_structure(
+    diagnostics: Any,
+) -> Dict[str, Any]:
+    """
+    Vérifie la structure des diagnostics du profil.
+
+    La structure scientifique interne n'est pas imposée :
+    les diagnostics sont conservés sans leur attribuer une
+    signification qui ne serait pas documentée.
+    """
+
+    if diagnostics is None:
+        return {
+            "available": False,
+            "value": None,
+        }
+
+    if isinstance(diagnostics, dict):
+        return {
+            "available": True,
+            "value": json_safe(diagnostics),
+        }
+
+    if hasattr(diagnostics, "__dataclass_fields__"):
+        return {
+            "available": True,
+            "value": json_safe(asdict(diagnostics)),
+        }
+
+    if isinstance(diagnostics, (list, tuple)):
+        return {
+            "available": True,
+            "value": json_safe(diagnostics),
+        }
+
+    if isinstance(diagnostics, np.ndarray):
+        return {
+            "available": True,
+            "value": json_safe(diagnostics),
+        }
+
+    return {
+        "available": True,
+        "value": repr(diagnostics),
+        "representation_only": True,
+    }
+
+
+# ============================================================================
+# VALIDATION DU PROFIL
+# ============================================================================
+
+def validate_profile(
+    result: Any,
+    q: Any,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Vérifie la cohérence du profil q avec la grille radiale.
+
+    La grille est attendue sous le nom r_star_grid.
+    Cette attente correspond à l'interface de ScatteringResult
+    utilisée par integrate_modes.py.
+    """
+
+    if not hasattr(result, "r_star_grid"):
+        raise AttributeError(
+            "Le résultat d'intégration ne possède pas r_star_grid."
+        )
+
+    r_star = safe_array(
+        "r_star_grid",
+        result.r_star_grid,
+    )
+
+    q_array = safe_array(
+        "q",
+        q,
+    )
+
+    if r_star.size != q_array.size:
+        raise ValueError(
+            "Incompatibilité de dimensions : "
+            f"r_star_grid={r_star.size}, q={q_array.size}."
+        )
+
+    if not np.all(np.isfinite(r_star)):
+        raise ValueError(
+            "La grille r_star contient des valeurs non finies."
+        )
+
+    differences = np.diff(r_star)
+
+    if np.any(differences <= 0.0):
+        raise ValueError(
+            "La grille r_star doit être strictement croissante."
+        )
+
+    if not np.any(np.isfinite(q_array)):
+        raise ValueError(
+            "Le profil q ne contient aucune valeur finie."
+        )
+
+    return r_star, q_array
+
+
+def validate_radial_endpoint(
+    result: Any,
+    requested_rmax: float,
 ) -> None:
     """
-    Exporte la configuration, l'environnement et les résultats de synthèse.
+    Vérifie que l'intégration a atteint l'extrémité demandée.
+
+    La tolérance sert uniquement à contrôler la représentation
+    numérique de l'extrémité, pas à établir une précision physique.
+    """
+
+    r_star = safe_array(
+        "r_star_grid",
+        result.r_star_grid,
+    )
+
+    actual_endpoint = float(r_star[-1])
+
+    tolerance = 1e-9 * max(
+        1.0,
+        abs(requested_rmax),
+    )
+
+    if not math.isclose(
+        actual_endpoint,
+        requested_rmax,
+        rel_tol=1e-9,
+        abs_tol=tolerance,
+    ):
+        raise ValueError(
+            "L'intégration n'a pas atteint l'extrémité radiale demandée : "
+            f"demandée={requested_rmax}, "
+            f"obtenue={actual_endpoint}."
+        )
+
+
+# ============================================================================
+# VALIDATION DE L'ESTIMATION
+# ============================================================================
+
+def validate_fit_result(
+    fit: Any,
+) -> Dict[str, Any]:
+    """
+    Vérifie le dictionnaire renvoyé par
+    estimate_cauchy_divergence_slope.
+    """
+
+    if not isinstance(fit, dict):
+        raise TypeError(
+            "L'estimateur doit renvoyer un dictionnaire."
+        )
+
+    if "slope" not in fit:
+        raise KeyError(
+            "Le résultat de l'estimateur ne contient pas 'slope'."
+        )
+
+    if "r2" not in fit:
+        raise KeyError(
+            "Le résultat de l'estimateur ne contient pas 'r2'."
+        )
+
+    if "n_points" not in fit:
+        raise KeyError(
+            "Le résultat de l'estimateur ne contient pas 'n_points'."
+        )
+
+    slope = require_finite(
+        "fit['slope']",
+        fit["slope"],
+    )
+
+    r2 = require_finite(
+        "fit['r2']",
+        fit["r2"],
+    )
+
+    n_points = require_integer(
+        "fit['n_points']",
+        fit["n_points"],
+        minimum=2,
+    )
+
+    if r2 < -1e-10 or r2 > 1.0 + 1e-10:
+        raise ValueError(
+            f"R² hors de l'intervalle attendu : {r2}."
+        )
+
+    return {
+        "slope": slope,
+        "r2": r2,
+        "n_points": n_points,
+        "raw": json_safe(fit),
+    }
+
+
+# ============================================================================
+# JOURNALISATION
+# ============================================================================
+
+def configure_logging(
+    output_dir: Path,
+    overwrite: bool = True,
+) -> logging.Logger:
+
+    output_dir.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    logger = logging.getLogger(
+        "experiment_cauchy_slope"
+    )
+
+    logger.setLevel(logging.DEBUG)
+    logger.propagate = False
+
+    for handler in list(logger.handlers):
+        logger.removeHandler(handler)
+        try:
+            handler.close()
+        except Exception:
+            pass
+
+    log_path = output_dir / LOG_FILENAME
+
+    if log_path.exists() and not overwrite:
+        raise FileExistsError(
+            f"Journal déjà existant : {log_path}"
+        )
+
+    file_mode = "w" if overwrite else "x"
+
+    file_handler = logging.FileHandler(
+        log_path,
+        mode=file_mode,
+        encoding="utf-8",
+    )
+
+    file_handler.setLevel(logging.DEBUG)
+
+    formatter = logging.Formatter(
+        "%(asctime)s | %(levelname)s | %(message)s"
+    )
+
+    file_handler.setFormatter(formatter)
+
+    console_handler = logging.StreamHandler(
+        sys.stdout
+    )
+
+    console_handler.setLevel(logging.INFO)
+    console_handler.setFormatter(formatter)
+
+    logger.addHandler(file_handler)
+    logger.addHandler(console_handler)
+
+    return logger
+
+
+# ============================================================================
+# EXÉCUTION D'UN CAS
+# ============================================================================
+
+def run_single_case(
+    config: ExperimentConfig,
+    chi: float,
+    r_star_max: float,
+    tail_fraction: float,
+    logger: logging.Logger,
+) -> ExperimentRecord:
+    """
+    Exécute un cas :
+
+        1. construction des paramètres de Kerr ;
+        2. intégration radiale ;
+        3. vérification de la grille ;
+        4. calcul du profil conforme ;
+        5. contrôle des diagnostics ;
+        6. estimation de la pente ;
+        7. conservation des diagnostics numériques.
+
+    Les erreurs sont enregistrées dans le résultat du cas.
+    """
+
+    started = time.perf_counter()
+
+    a_kerr = chi * config.mass
+
+    interval = r_star_max - config.r_star_min
+
+    requested_points = int(
+        math.ceil(
+            config.points_per_unit * interval
+        )
+    )
+
+    record = ExperimentRecord(
+        spin_ratio=chi,
+        a_kerr=a_kerr,
+        mass=config.mass,
+        r_star_min=config.r_star_min,
+        r_star_max=r_star_max,
+        tail_fraction=tail_fraction,
+        requested_num_points=requested_points,
+    )
+
+    logger.info(
+        "Début : chi=%.6f, a=%.8g, r*_max=%.8g, tail=%.4f, N=%d",
+        chi,
+        a_kerr,
+        r_star_max,
+        tail_fraction,
+        requested_points,
+    )
+
+    try:
+
+        # --------------------------------------------------------------------
+        # 1. Paramètres de Kerr
+        # --------------------------------------------------------------------
+
+        params = KerrParameters(
+            config.mass,
+            a_kerr,
+        )
+
+        # --------------------------------------------------------------------
+        # 2. Intégration
+        # --------------------------------------------------------------------
+
+        result = integrate_carter_radial(
+            params,
+            r_star_min=config.r_star_min,
+            r_star_max=r_star_max,
+            num_points=requested_points,
+        )
+
+        # --------------------------------------------------------------------
+        # 3. Vérification de la grille
+        # --------------------------------------------------------------------
+
+        validate_radial_endpoint(
+            result,
+            r_star_max,
+        )
+
+        r_star = safe_array(
+            "r_star_grid",
+            result.r_star_grid,
+        )
+
+        record.actual_num_points = int(
+            r_star.size
+        )
+
+        # --------------------------------------------------------------------
+        # 4. Diagnostics du Wronskien
+        # --------------------------------------------------------------------
+
+        if hasattr(result, "wronskian_drift"):
+
+            record.wronskian_drift = (
+                optional_finite_float(
+                    result.wronskian_drift
+                )
+            )
+
+            if record.wronskian_drift is None:
+                logger.warning(
+                    "Dérive du Wronskien non finie pour chi=%.4f, "
+                    "r*_max=%.4f.",
+                    chi,
+                    r_star_max,
+                )
+
+        else:
+
+            logger.warning(
+                "Le résultat d'intégration ne fournit pas "
+                "wronskian_drift."
+            )
+
+        # --------------------------------------------------------------------
+        # 5. Profil conforme
+        # --------------------------------------------------------------------
+
+        profile_output = compute_conformal_factor_profile(
+            result
+        )
+
+        if not isinstance(
+            profile_output,
+            (tuple, list),
+        ):
+            raise TypeError(
+                "compute_conformal_factor_profile doit renvoyer "
+                "(q, diagnostics)."
+            )
+
+        if len(profile_output) != 2:
+            raise ValueError(
+                "compute_conformal_factor_profile doit renvoyer "
+                "exactement deux éléments."
+            )
+
+        q, q_diagnostics = profile_output
+
+        r_star, q_array = validate_profile(
+            result,
+            q,
+        )
+
+        finite_mask = np.isfinite(q_array)
+
+        finite_q = q_array[finite_mask]
+
+        record.q_finite_count = int(
+            np.count_nonzero(finite_mask)
+        )
+
+        record.q_nonfinite_count = int(
+            q_array.size - record.q_finite_count
+        )
+
+        if finite_q.size == 0:
+            raise ValueError(
+                "Le profil q ne contient aucune donnée finie."
+            )
+
+        record.q_min = float(
+            np.min(finite_q)
+        )
+
+        record.q_max = float(
+            np.max(finite_q)
+        )
+
+        record.profile_diagnostics = (
+            validate_diagnostic_structure(
+                q_diagnostics
+            )
+        )
+
+        if record.q_nonfinite_count > 0:
+            logger.warning(
+                "Profil q : %d valeur(s) non finie(s) sur %d.",
+                record.q_nonfinite_count,
+                q_array.size,
+            )
+
+        # --------------------------------------------------------------------
+        # 6. Estimation de la pente
+        # --------------------------------------------------------------------
+
+        fit = estimate_cauchy_divergence_slope(
+            result,
+            q_array,
+            tail_fraction=tail_fraction,
+        )
+
+        fit_data = validate_fit_result(
+            fit
+        )
+
+        record.slope = fit_data["slope"]
+        record.r2 = fit_data["r2"]
+        record.n_points = fit_data["n_points"]
+        record.fit_diagnostics = fit_data["raw"]
+
+        # --------------------------------------------------------------------
+        # 7. Dernier offset intérieur
+        # --------------------------------------------------------------------
+
+        if hasattr(result, "eps_minus_grid"):
+
+            eps_minus = safe_array(
+                "eps_minus_grid",
+                result.eps_minus_grid,
+            )
+
+            if eps_minus.size != r_star.size:
+                raise ValueError(
+                    "eps_minus_grid et r_star_grid "
+                    "n'ont pas la même longueur."
+                )
+
+            record.eps_minus_endpoint = optional_finite_float(
+                eps_minus[-1]
+            )
+
+        # --------------------------------------------------------------------
+        # 8. Statut
+        # --------------------------------------------------------------------
+
+        record.status = "success"
+
+        logger.info(
+            "Réussite : chi=%.4f, r*_max=%.4f, tail=%.3f, "
+            "slope=%+.7g, R²=%.6f, n=%d.",
+            chi,
+            r_star_max,
+            tail_fraction,
+            record.slope,
+            record.r2,
+            record.n_points,
+        )
+
+    except Exception as exc:
+
+        record.status = "failed"
+        record.error_type = type(exc).__name__
+        record.error_message = str(exc)
+
+        if config.save_tracebacks:
+            record.traceback_text = traceback.format_exc()
+
+        logger.exception(
+            "Échec : chi=%.6f, r*_max=%.6f, tail=%.4f.",
+            chi,
+            r_star_max,
+            tail_fraction,
+        )
+
+    finally:
+
+        record.elapsed_seconds = (
+            time.perf_counter() - started
+        )
+
+    return record
+
+
+# ============================================================================
+# EXÉCUTION DE L'EXPÉRIENCE
+# ============================================================================
+
+def run_experiment(
+    config: ExperimentConfig,
+    logger: Optional[logging.Logger] = None,
+) -> List[ExperimentRecord]:
+
+    validate_config(config)
+
+    if logger is None:
+        logger = logging.getLogger(
+            "experiment_cauchy_slope"
+        )
+
+        if not logger.handlers:
+            logger.addHandler(
+                logging.StreamHandler(sys.stdout)
+            )
+
+        logger.setLevel(logging.INFO)
+
+    records: List[ExperimentRecord] = []
+
+    total_cases = sum(
+        len(radial_values) * len(config.tail_fractions)
+        for _, radial_values in config.spin_cases
+    )
+
+    logger.info(
+        "Début de l'expérience : %d cas prévus.",
+        total_cases,
+    )
+
+    case_index = 0
+
+    for chi, radial_values in config.spin_cases:
+
+        for r_star_max in radial_values:
+
+            for tail_fraction in config.tail_fractions:
+
+                case_index += 1
+
+                logger.info(
+                    "Progression : %d/%d.",
+                    case_index,
+                    total_cases,
+                )
+
+                record = run_single_case(
+                    config=config,
+                    chi=chi,
+                    r_star_max=r_star_max,
+                    tail_fraction=tail_fraction,
+                    logger=logger,
+                )
+
+                records.append(record)
+
+                if (
+                    config.fail_fast
+                    and record.status != "success"
+                ):
+                    logger.error(
+                        "Arrêt anticipé demandé après l'échec "
+                        "du cas %d/%d.",
+                        case_index,
+                        total_cases,
+                    )
+
+                    return records
+
+    logger.info(
+        "Expérience terminée : %d cas enregistrés.",
+        len(records),
+    )
+
+    return records
+
+
+# ============================================================================
+# STATISTIQUES DESCRIPTIVES
+# ============================================================================
+
+def descriptive_statistics(
+    values: Sequence[Optional[float]],
+) -> Optional[Dict[str, Any]]:
+
+    finite_values = [
+        float(value)
+        for value in values
+        if value is not None
+        and math.isfinite(float(value))
+    ]
+
+    if not finite_values:
+        return None
+
+    array = np.asarray(
+        finite_values,
+        dtype=float,
+    )
+
+    return {
+        "count": int(array.size),
+        "minimum": float(np.min(array)),
+        "maximum": float(np.max(array)),
+        "mean": float(np.mean(array)),
+        "median": float(np.median(array)),
+        "standard_deviation_population": float(
+            np.std(array, ddof=0)
+        ),
+    }
+
+
+def build_summary(
+    records: Sequence[ExperimentRecord],
+) -> Dict[str, Any]:
+
+    total = len(records)
+
+    successful = [
+        record
+        for record in records
+        if record.status == "success"
+    ]
+
+    failed = [
+        record
+        for record in records
+        if record.status != "success"
+    ]
+
+    status_counts: Dict[str, int] = {}
+
+    for record in records:
+        status_counts[record.status] = (
+            status_counts.get(record.status, 0) + 1
+        )
+
+    slopes = [
+        record.slope
+        for record in successful
+    ]
+
+    r2_values = [
+        record.r2
+        for record in successful
+    ]
+
+    wronskian_values = [
+        record.wronskian_drift
+        for record in successful
+    ]
+
+    elapsed_values = [
+        record.elapsed_seconds
+        for record in records
+    ]
+
+    summary = {
+        "total_cases": total,
+        "successful_cases": len(successful),
+        "failed_cases": len(failed),
+        "success_rate": (
+            len(successful) / total
+            if total > 0
+            else None
+        ),
+        "status_counts": status_counts,
+        "slope_statistics": descriptive_statistics(
+            slopes
+        ),
+        "r2_statistics": descriptive_statistics(
+            r2_values
+        ),
+        "wronskian_drift_statistics": descriptive_statistics(
+            wronskian_values
+        ),
+        "execution_time_statistics_seconds": descriptive_statistics(
+            elapsed_values
+        ),
+        "failed_case_descriptions": [
+            {
+                "spin_ratio": record.spin_ratio,
+                "r_star_max": record.r_star_max,
+                "tail_fraction": record.tail_fraction,
+                "error_type": record.error_type,
+                "error_message": record.error_message,
+            }
+            for record in failed
+        ],
+    }
+
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+
+    for record in successful:
+
+        key = (
+            f"chi={record.spin_ratio:.8g}"
+            f"|rmax={record.r_star_max:.8g}"
+        )
+
+        grouped.setdefault(
+            key,
+            [],
+        ).append({
+            "tail_fraction": record.tail_fraction,
+            "slope": record.slope,
+            "r2": record.r2,
+            "n_points": record.n_points,
+            "wronskian_drift": record.wronskian_drift,
+        })
+
+    summary["grouped_results"] = grouped
+
+    return summary
+
+
+# ============================================================================
+# MÉTADONNÉES ET EMPREINTES
+# ============================================================================
+
+def source_sha256(
+    module: Any,
+) -> Optional[str]:
+
+    try:
+        source_path = getattr(
+            module,
+            "__file__",
+            None,
+        )
+
+        if source_path is None:
+            return None
+
+        path = Path(source_path)
+
+        if not path.is_file():
+            return None
+
+        digest = hashlib.sha256()
+
+        with path.open("rb") as handle:
+
+            for chunk in iter(
+                lambda: handle.read(1024 * 1024),
+                b"",
+            ):
+                digest.update(chunk)
+
+        return digest.hexdigest()
+
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def collect_environment_metadata(
+    config: ExperimentConfig,
+) -> Dict[str, Any]:
+
+    try:
+        import scipy
+        scipy_version = scipy.__version__
+    except Exception:
+        scipy_version = None
+
+    try:
+        import kerr_radial
+        kerr_hash = source_sha256(kerr_radial)
+    except Exception:
+        kerr_hash = None
+
+    try:
+        import integrate_modes
+        integrate_hash = source_sha256(integrate_modes)
+    except Exception:
+        integrate_hash = None
+
+    return {
+        "experiment_version": SCRIPT_VERSION,
+        "timestamp_utc": datetime.now(
+            timezone.utc
+        ).isoformat(),
+        "python_version": sys.version,
+        "python_implementation": platform.python_implementation(),
+        "platform": platform.platform(),
+        "machine": platform.machine(),
+        "processor": platform.processor(),
+        "numpy_version": np.__version__,
+        "scipy_version": scipy_version,
+        "source_sha256": {
+            "kerr_radial": kerr_hash,
+            "integrate_modes": integrate_hash,
+        },
+        "configuration": json_safe(
+            asdict(config)
+        ),
+        "conventions": {
+            "spin_parameter": "chi = a/M",
+            "dimensional_kerr_parameter": "a = chi * M",
+            "r_star_grid": "strictly increasing",
+            "tail_fraction": (
+                "passed unchanged to "
+                "estimate_cauchy_divergence_slope"
+            ),
+        },
+        "methodological_limits": [
+            "A high R2 does not establish an asymptotic power law.",
+            "The experiment is not a resolution convergence study.",
+            "The Wronskian drift is reported without an arbitrary threshold.",
+            "The physical validity of the radial equation is not "
+            "established by this experiment.",
+            "The Carter separation constant convention must be audited "
+            "independently.",
+            "Non-finite profile values are counted and not silently "
+            "replaced.",
+        ],
+    }
+
+
+# ============================================================================
+# POLITIQUE DE SORTIE
+# ============================================================================
+
+def expected_output_paths(
+    output_dir: Path,
+) -> Tuple[Path, Path, Path]:
+
+    return (
+        output_dir / CSV_FILENAME,
+        output_dir / JSON_FILENAME,
+        output_dir / LOG_FILENAME,
+    )
+
+
+def check_output_policy(
+    config: ExperimentConfig,
+) -> None:
+
+    output_dir = config.output_dir
+
+    if output_dir.exists() and not output_dir.is_dir():
+        raise NotADirectoryError(
+            f"Le chemin de sortie n'est pas un répertoire : {output_dir}"
+        )
+
+    if config.overwrite:
+        return
+
+    collisions = [
+        path
+        for path in expected_output_paths(output_dir)
+        if path.exists()
+    ]
+
+    if collisions:
+        raise FileExistsError(
+            "Écrasement interdit : "
+            + ", ".join(str(path) for path in collisions)
+        )
+
+
+# ============================================================================
+# EXPORT ATOMIQUE
+# ============================================================================
+
+def atomic_write_text(
+    destination: Path,
+    content: str,
+    overwrite: bool,
+) -> None:
+    """
+    Écriture temporaire suivie d'un remplacement atomique.
+
+    Le fichier temporaire est créé dans le même répertoire.
     """
 
     destination.parent.mkdir(
@@ -949,228 +1480,292 @@ def export_metadata(
         exist_ok=True,
     )
 
-    payload = {
-        "experiment": {
-            "name": "Cauchy divergence slope sensitivity",
-            "script_version": SCRIPT_VERSION,
-            "timestamp_utc": datetime.now(
-                timezone.utc
-            ).isoformat(),
-            "purpose": (
-                "Numerical sensitivity analysis of the "
-                "model-defined Cauchy divergence slope estimator."
-            ),
-        },
+    if destination.exists() and not overwrite:
+        raise FileExistsError(
+            f"Fichier existant : {destination}"
+        )
 
-        "configuration": asdict(config),
-
-        "environment": {
-            "python_version": sys.version,
-            "platform": platform.platform(),
-            "numpy_version": np.__version__,
-        },
-
-        "summary": build_summary(records),
-
-        "interpretation_limits": [
-            "A high R2 does not establish asymptotic convergence.",
-            "The estimated slope depends on the selected tail fraction.",
-            "The estimated slope depends on the radial endpoint.",
-            "The integration resolution is not independently validated "
-            "by this experiment.",
-            "Wronskian drift is a numerical diagnostic, not a proof "
-            "of physical validity.",
-            "The experiment does not independently validate the "
-            "underlying Kerr-Madelung-Bohm physical model.",
-        ],
-
-        "records": [
-            asdict(record)
-            for record in records
-        ],
-    }
-
-    temporary = destination.with_suffix(
-        destination.suffix + ".tmp"
+    temporary = destination.with_name(
+        destination.name + f".tmp.{os.getpid()}"
     )
 
     try:
 
         with temporary.open(
-            "w",
+            "x",
             encoding="utf-8",
+            newline="",
         ) as handle:
 
-            json.dump(
-                json_safe(payload),
-                handle,
-                indent=4,
-                ensure_ascii=False,
-                allow_nan=False,
-            )
-
+            handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
+
+        if destination.exists() and not overwrite:
+            raise FileExistsError(
+                f"Fichier apparu pendant l'export : {destination}"
+            )
 
         os.replace(
             temporary,
             destination,
         )
 
-    except Exception:
+    finally:
 
-        if temporary.exists():
-            temporary.unlink()
+        try:
+            if temporary.exists():
+                temporary.unlink()
+        except OSError:
+            pass
 
-        raise
+
+def export_csv(
+    records: Sequence[ExperimentRecord],
+    destination: Path,
+    overwrite: bool = True,
+) -> None:
+
+    from io import StringIO
+
+    fieldnames = list(
+        ExperimentRecord.__dataclass_fields__.keys()
+    )
+
+    buffer = StringIO(
+        newline=""
+    )
+
+    writer = csv.DictWriter(
+        buffer,
+        fieldnames=fieldnames,
+        extrasaction="raise",
+    )
+
+    writer.writeheader()
+
+    for record in records:
+
+        row = asdict(record)
+
+        serialized_row = {}
+
+        for key, value in row.items():
+
+            if isinstance(
+                value,
+                (dict, list, tuple),
+            ):
+                serialized_row[key] = json.dumps(
+                    json_safe(value),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                )
+            else:
+                serialized_row[key] = json_safe(value)
+
+        writer.writerow(
+            serialized_row
+        )
+
+    atomic_write_text(
+        destination,
+        buffer.getvalue(),
+        overwrite=overwrite,
+    )
+
+
+def export_json(
+    metadata: Dict[str, Any],
+    destination: Path,
+    overwrite: bool = True,
+) -> None:
+
+    content = json.dumps(
+        json_safe(metadata),
+        indent=2,
+        ensure_ascii=False,
+        allow_nan=False,
+        sort_keys=True,
+    )
+
+    atomic_write_text(
+        destination,
+        content + "\n",
+        overwrite=overwrite,
+    )
 
 
 # ============================================================================
-# RAPPORT CONSOLE
+# AFFICHAGE
 # ============================================================================
 
 def print_results_table(
     records: Sequence[ExperimentRecord],
 ) -> None:
-    """
-    Affiche une table lisible des résultats individuels.
-    """
 
-    header = (
-        f"{'a':>6} "
-        f"{'r*max':>9} "
-        f"{'tail':>7} "
-        f"{'eps_min':>13} "
-        f"{'slope':>11} "
-        f"{'R2':>9} "
-        f"{'n':>6} "
-        f"{'drift':>11} "
-        f"{'status':>22}"
+    headers = (
+        "chi",
+        "a",
+        "r*_max",
+        "tail",
+        "slope",
+        "R2",
+        "n",
+        "Wronskien",
+        "statut",
     )
 
-    print()
-    print(header)
-    print("-" * len(header))
+    rows = []
 
     for record in records:
 
-        def fmt(value: Optional[float], precision: int = 4) -> str:
-            if value is None:
-                return "N/A"
-            return f"{value:.{precision}e}"
+        rows.append((
+            f"{record.spin_ratio:.4f}",
+            f"{record.a_kerr:.5g}",
+            f"{record.r_star_max:.5g}",
+            f"{record.tail_fraction:.3f}",
+            (
+                f"{record.slope:+.7g}"
+                if record.slope is not None
+                else "—"
+            ),
+            (
+                f"{record.r2:.6f}"
+                if record.r2 is not None
+                else "—"
+            ),
+            (
+                str(record.n_points)
+                if record.n_points is not None
+                else "—"
+            ),
+            (
+                f"{record.wronskian_drift:.3e}"
+                if record.wronskian_drift is not None
+                else "—"
+            ),
+            record.status,
+        ))
 
-        slope_text = (
-            f"{record.slope:+.5f}"
-            if record.slope is not None
-            else "N/A"
+    widths = [
+        max(
+            len(headers[index]),
+            *(
+                len(row[index])
+                for row in rows
+            ),
+        )
+        for index in range(len(headers))
+    ]
+
+    def format_row(
+        row: Sequence[str],
+    ) -> str:
+
+        return " | ".join(
+            value.ljust(widths[index])
+            for index, value in enumerate(row)
         )
 
-        r2_text = (
-            f"{record.r2:.5f}"
-            if record.r2 is not None
-            else "N/A"
+    print()
+    print(format_row(headers))
+    print(
+        "-+-".join(
+            "-" * width
+            for width in widths
         )
+    )
 
-        n_text = (
-            str(record.n_points)
-            if record.n_points is not None
-            else "N/A"
-        )
-
-        print(
-            f"{record.spin:6.3f} "
-            f"{record.r_star_max:9.2f} "
-            f"{record.tail_fraction:7.3f} "
-            f"{fmt(record.eps_minus_final, 3):>13} "
-            f"{slope_text:>11} "
-            f"{r2_text:>9} "
-            f"{n_text:>6} "
-            f"{fmt(record.wronskian_drift, 3):>11} "
-            f"{record.status:>22}"
-        )
+    for row in rows:
+        print(format_row(row))
 
     print()
 
 
 def print_summary(
-    records: Sequence[ExperimentRecord],
+    summary: Dict[str, Any],
 ) -> None:
-    """
-    Affiche le résumé statistique sans interprétation physique excessive.
-    """
 
-    summary = build_summary(records)
-
-    print("=" * 72)
+    print("=" * 76)
     print("SYNTHÈSE DE L'EXPÉRIENCE")
-    print("=" * 72)
+    print("=" * 76)
 
     print(
-        "Cas exécutés :",
-        summary["total_cases"],
+        f"Cas exécutés       : {summary['total_cases']}"
     )
 
     print(
-        "Cas réussis :",
-        summary["successful_cases"],
+        f"Cas réussis        : {summary['successful_cases']}"
     )
 
     print(
-        "Cas échoués :",
-        summary["failed_cases"],
+        f"Cas échoués        : {summary['failed_cases']}"
     )
 
-    print(
-        "Taux de réussite :",
-        summary["success_rate"],
+    success_rate = summary["success_rate"]
+
+    if success_rate is not None:
+        print(
+            f"Taux de réussite   : {100.0 * success_rate:.2f} %"
+        )
+
+    statistics_labels = (
+        ("slope_statistics", "Pentes"),
+        ("r2_statistics", "R²"),
+        (
+            "wronskian_drift_statistics",
+            "Dérive du Wronskien",
+        ),
+        (
+            "execution_time_statistics_seconds",
+            "Durée (secondes)",
+        ),
     )
+
+    for key, label in statistics_labels:
+
+        stats = summary.get(key)
+
+        if stats is None:
+            print(
+                f"{label:<24}: aucune donnée"
+            )
+            continue
+
+        print(
+            f"{label:<24}: "
+            f"n={stats['count']}, "
+            f"min={stats['minimum']:.6g}, "
+            f"max={stats['maximum']:.6g}, "
+            f"moyenne={stats['mean']:.6g}, "
+            f"médiane={stats['median']:.6g}"
+        )
 
     print("\nRépartition des statuts :")
 
-    for status, count in summary["status_counts"].items():
-        print(f"  {status:<24} {count}")
-
-    print("\nStatistiques des pentes :")
-    print(
-        json.dumps(
-            summary["slope_statistics"],
-            indent=2,
-            ensure_ascii=False,
+    for status, count in sorted(
+        summary["status_counts"].items()
+    ):
+        print(
+            f"  {status:<32} {count}"
         )
-    )
 
-    print("\nStatistiques des R² :")
-    print(
-        json.dumps(
-            summary["r2_statistics"],
-            indent=2,
-            ensure_ascii=False,
-        )
-    )
-
-    print("\nStatistiques de dérive du Wronskien :")
-    print(
-        json.dumps(
-            summary["wronskian_drift_statistics"],
-            indent=2,
-            ensure_ascii=False,
-        )
-    )
-
-    print("=" * 72)
+    print("=" * 76)
 
 
 # ============================================================================
-# ARGUMENTS CLI
+# INTERFACE EN LIGNE DE COMMANDE
 # ============================================================================
 
-def parse_args(
+def parse_arguments(
     argv: Optional[Sequence[str]] = None,
 ) -> argparse.Namespace:
 
     parser = argparse.ArgumentParser(
         description=(
-            "Étude de sensibilité de l'exposant de divergence de Cauchy."
+            "Étude de sensibilité de la pente de divergence "
+            "de Cauchy dans le modèle radial Kerr."
         )
     )
 
@@ -1178,43 +1773,66 @@ def parse_args(
         "--output-dir",
         type=Path,
         default=Path("results_cauchy_slope"),
-        help="Répertoire des exports et journaux.",
+        help="Répertoire de sortie.",
     )
 
     parser.add_argument(
         "--r-star-min",
         type=float,
         default=DEFAULT_R_STAR_MIN,
-        help="Borne radiale initiale.",
+        help="Borne inférieure de r*.",
     )
 
     parser.add_argument(
         "--points-per-unit",
         type=float,
         default=DEFAULT_POINTS_PER_UNIT,
-        help="Nombre de points demandé par unité de r*.",
+        help="Densité de points par unité de r*.",
     )
 
     parser.add_argument(
         "--mass",
         type=float,
-        default=1.0,
-        help="Masse Kerr.",
+        default=DEFAULT_MASS,
+        help="Masse Kerr M.",
     )
 
     parser.add_argument(
         "--fail-fast",
         action="store_true",
-        help="Interrompt l'expérience au premier cas échoué.",
+        help="Arrêt au premier cas échoué.",
     )
 
     parser.add_argument(
         "--no-tracebacks",
         action="store_true",
-        help="N'enregistre pas les tracebacks dans le JSON.",
+        help="Ne pas conserver les tracebacks.",
+    )
+
+    parser.add_argument(
+        "--no-overwrite",
+        action="store_true",
+        help="Refuser l'écrasement des fichiers existants.",
     )
 
     return parser.parse_args(argv)
+
+
+def config_from_arguments(
+    args: argparse.Namespace,
+) -> ExperimentConfig:
+
+    return ExperimentConfig(
+        spin_cases=DEFAULT_SPIN_CASES,
+        tail_fractions=DEFAULT_TAIL_FRACTIONS,
+        r_star_min=args.r_star_min,
+        points_per_unit=args.points_per_unit,
+        mass=args.mass,
+        output_dir=args.output_dir,
+        overwrite=not args.no_overwrite,
+        fail_fast=args.fail_fast,
+        save_tracebacks=not args.no_tracebacks,
+    )
 
 
 # ============================================================================
@@ -1224,98 +1842,150 @@ def parse_args(
 def main(
     argv: Optional[Sequence[str]] = None,
 ) -> int:
+    """
+    Codes de retour :
 
-    args = parse_args(argv)
-
-    config = ExperimentConfig(
-        spin_cases=DEFAULT_SPIN_CASES,
-        tail_fractions=DEFAULT_TAIL_FRACTIONS,
-        r_star_min=args.r_star_min,
-        points_per_unit=args.points_per_unit,
-        mass=args.mass,
-        output_dir=args.output_dir,
-        fail_fast=args.fail_fast,
-        save_tracebacks=not args.no_tracebacks,
-    )
+        0 : tous les cas ont réussi.
+        1 : au moins un cas a échoué.
+        2 : configuration ou arguments invalides.
+        3 : erreur d'exécution ou d'export.
+    """
 
     try:
-        validate_config(config)
 
-    except Exception as exc:
-        print(
-            f"Configuration invalide : {type(exc).__name__}: {exc}",
-            file=sys.stderr,
+        args = parse_arguments(
+            argv
         )
-        return 2
 
-    logger = configure_logging(
-        config.output_dir
-    )
+        config = config_from_arguments(
+            args
+        )
 
-    logger.info("Configuration validée.")
+        validate_config(
+            config
+        )
 
-    try:
+        check_output_policy(
+            config
+        )
+
+        config.output_dir.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        logger = configure_logging(
+            config.output_dir,
+            overwrite=config.overwrite,
+        )
+
+        logger.info(
+            "Version du script : %s",
+            SCRIPT_VERSION,
+        )
+
+        logger.info(
+            "Convention du spin : chi=a/M ; a=chi*M."
+        )
+
+        logger.info(
+            "Configuration validée."
+        )
 
         records = run_experiment(
             config,
             logger,
         )
 
-        csv_path = config.output_dir / CSV_FILENAME
-        json_path = config.output_dir / JSON_FILENAME
+        summary = build_summary(
+            records
+        )
+
+        metadata = collect_environment_metadata(
+            config
+        )
+
+        metadata["summary"] = summary
+
+        metadata["records"] = [
+            asdict(record)
+            for record in records
+        ]
+
+        csv_path = (
+            config.output_dir / CSV_FILENAME
+        )
+
+        json_path = (
+            config.output_dir / JSON_FILENAME
+        )
 
         export_csv(
             records,
             csv_path,
+            overwrite=config.overwrite,
         )
 
-        export_metadata(
-            config,
-            records,
+        export_json(
+            metadata,
             json_path,
+            overwrite=config.overwrite,
         )
 
-        print_results_table(records)
-        print_summary(records)
-
-        logger.info(
-            "CSV exporté : %s",
-            csv_path,
+        print_results_table(
+            records
         )
 
-        logger.info(
-            "JSON exporté : %s",
-            json_path,
+        print_summary(
+            summary
         )
 
-        failed = [
-            record
-            for record in records
-            if record.status != "success"
-        ]
+        print(
+            f"\nCSV     : {csv_path.resolve()}"
+        )
 
-        if failed:
-            logger.warning(
-                "%d cas sur %d n'ont pas abouti.",
-                len(failed),
-                len(records),
-            )
+        print(
+            f"JSON    : {json_path.resolve()}"
+        )
+
+        print(
+            f"Journal : "
+            f"{(config.output_dir / LOG_FILENAME).resolve()}"
+        )
+
+        if summary["failed_cases"] > 0:
             return 1
-
-        logger.info(
-            "Tous les cas ont été exécutés avec succès."
-        )
 
         return 0
 
-    except Exception:
+    except (
+        TypeError,
+        ValueError,
+        FileExistsError,
+        NotADirectoryError,
+    ) as exc:
 
-        logger.exception(
-            "Erreur fatale pendant l'expérience."
+        print(
+            f"ERREUR DE CONFIGURATION : {exc}",
+            file=sys.stderr,
         )
+
+        return 2
+
+    except Exception as exc:
+
+        print(
+            f"ERREUR GÉNÉRALE : "
+            f"{type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+
+        traceback.print_exc()
 
         return 3
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(
+        main()
+    )
