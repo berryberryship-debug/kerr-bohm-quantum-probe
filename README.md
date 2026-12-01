@@ -95,7 +95,8 @@ kerr-bohm-quantum-probe/
 ├── convergence.py               # Étude de convergence (ordre observé, Richardson)
 ├── extend_ring_singularity.py   # Balayage intérieur vers la singularité annulaire (solveur à raccorder)
 ├── measure_spin_effect.py       # Balayage en spin χ, comparaison à Schwarzschild (solveur à raccorder)
-└── test_integration.py          # Tests d'intégration logicielle (solveurs factices)
+├── test_integration.py          # Tests d'intégration logicielle (solveurs factices)
+└── sweep_slope_window.py        # Balayage de la pente log-log selon r*_max et tail_fraction
 ```
 
 > **Source de la description ci-dessus.** Les rôles de `convergence.py`, `extend_ring_singularity.py` et `measure_spin_effect.py` sont déduits **uniquement** de `test_integration.py` (voir section 5). Le code source de ces trois modules n'a pas été relu ; leurs paramètres par défaut et leur usage en ligne de commande ne sont donc pas documentés ici.
@@ -202,6 +203,34 @@ Une `ValueError` est levée pour moins de trois valeurs, un `refinement_ratio` �
 | Intégration entre modules, exports CSV/JSON, validations | Comportement physique du modèle Kerr–Madelung–Bohm |
 | Détection d'instabilités (Cauchy, changements de signe) sur solveurs factices | Convergence des vrais solveurs |
 | `NotImplementedError` maintenu sur les deux raccordements, et sur les deux `main()` appelés sans solveur | Toute valeur physique de référence |
+
+---
+
+## 5bis. Résultats numériques reproductibles (diagnostic de pente)
+
+Sorties produites par `sweep_slope_window.py`, qui appelle `integrate_carter_radial`, `compute_conformal_factor_profile` et `estimate_cauchy_divergence_slope` sans les modifier.
+
+**Paramètres :** $M=1$, $\omega=0.8$, $l=m=1$, $\mu=0$, $r_{*,min}=-35$, `num_points` $=40\,(r_{*,max}+35)$, $\theta=\pi/4$, `include_angular_term=False`, `hbar_over_m=1`, `tail_fraction=0.2`.
+**Environnement :** Python 3.12.3, NumPy 2.5.4, SciPy 1.18.1.
+
+| $a/M$ | $k_-$ | $r_{*,max}$ | $\epsilon_-$ terminal | pente $p$ | $R^2$ | `wronskian_drift` |
+|---|---|---|---|---|---|---|
+| 0.5 | −1.066025 | 10 | 4.2e-25 | −1.0036 | 0.9969 | 1.2e-11 |
+| 0.5 | −1.066025 | 20 | 3.6e-53 | −0.9998 | 0.9978 | 1.2e-11 |
+| 0.5 | −1.066025 | 35 | 2.8e-95 | −0.9999 | 0.9987 | 1.2e-11 |
+| 0.9 | +2.283392e-03 | 35 | 2.0e-12 | −0.7689 | 1.0000 | 3.9e-12 |
+| 0.9 | +2.283392e-03 | 100 | 3.0e-34 | −1.0044 | 1.0000 | 3.9e-12 |
+| 0.9 | +2.283392e-03 | 200 | 8.3e-68 | −1.0001 | 1.0000 | 3.9e-12 |
+| 0.99 | +0.2237034 | 35 | 6.8e-04 | −0.5948 | 0.1529 | 3.8e-12 |
+| 0.99 | +0.2237034 | 100 | 1.6e-08 | −1.1064 | 0.7023 | 3.8e-12 |
+| 0.99 | +0.2237034 | 200 | 1.2e-15 | −0.9955 | 0.8663 | 4.0e-12 |
+| 0.99 | +0.2237034 | 400 | 6.3e-30 | −0.9958 | 0.9545 | 4.4e-12 |
+
+**Lecture, sans extrapolation :**
+- La pente se rapproche de $-1$ lorsque la fenêtre est assez étendue pour que $\epsilon_-$ devienne très petit.
+- Avec une fenêtre courte, la pente s'écarte de $-1$ ($a=0.9$, $r_{*,max}=35$ : $-0.77$).
+- Pour $a=0.99$, $R^2$ reste modeste (0.87–0.95) et la pente dépend de la fraction de queue (avec `tail_fraction=0.05` : $-0.90$ à $r_{*,max}=200$ et $-0.91$ à $400$).
+- Ces résultats sont des diagnostics numériques (voir section 7), et non une démonstration de la loi $\epsilon_-^{-1}$.
 
 ---
 
