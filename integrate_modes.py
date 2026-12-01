@@ -1,7 +1,12 @@
 
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
 """
 integrate_modes.py
 ==================
+
+Version : 2.1.0
 
 Intégration numérique de l'équation radiale de Carter dans la région
 inter-horizons d'un trou noir de Kerr.
@@ -13,39 +18,38 @@ Fonctionnalités
 3. Intégration complexe de l'équation radiale par DOP853.
 4. Extraction des coefficients asymptotiques par projection de
    Wronskien lorsque k_- est suffisamment éloigné de zéro.
-5. Bascule vers une représentation affine locale lorsque k_- -> 0,
-   sans présenter ces coefficients comme des amplitudes de diffusion.
-6. Contrôle de conservation du Wronskien.
+5. Bascule vers une représentation affine locale lorsque k_- -> 0.
+6. Contrôle relatif ET absolu de la conservation du Wronskien.
 7. Calcul du facteur conforme bohmien Omega² et de Q/m².
-8. Détection de changements de signe et localisation du premier zéro.
-9. Ajustement log-log exploratoire de la divergence près de r_-.
-10. Calcul d'un temps propre effectif intégré.
-11. Diagnostics numériques et validation des entrées.
+8. Détection des changements de signe sans franchir les lacunes
+   de données non finies.
+9. Localisation du premier zéro détectable.
+10. Ajustement log-log exploratoire de la divergence près de r_-.
+11. Calcul d'un temps propre effectif intégré.
+12. Diagnostics numériques, validation des entrées et exports JSON.
 
 Limites physiques à conserver
 -----------------------------
 - Le potentiel radial est celui du modèle fourni initialement.
-  Sa validation physique complète dépend de la transformation radiale
-  et de la convention exacte de séparation de Carter adoptées.
-- Le facteur conforme calculé ici est une construction du modèle.
-  Il ne constitue pas, à lui seul, une validation expérimentale
-  d'une métrique bohmienne.
-- Le rapport |A_out/A_in| est un rapport d'amplitudes. Il ne doit pas
-  être assimilé sans précaution à un coefficient de flux ou de probabilité.
-- La base affine utilisée lorsque k_- est proche de zéro ne définit
-  pas deux amplitudes de diffusion indépendantes.
-- L'inversion de r* conserve les offsets logarithmiques, mais les
-  opérations ultérieures qui utilisent directement Delta peuvent
-  encore atteindre les limites de représentation float64.
+- Sa validation physique dépend de l'équation radiale de départ,
+  de la séparation de Carter et de la transformation R -> psi.
+- Le facteur conforme calculé est une construction du modèle.
+- Le rapport |A_out/A_in| est un rapport d'amplitudes, pas un
+  coefficient de flux ou de probabilité.
+- La base affine lorsque k_- est proche de zéro ne définit pas
+  deux amplitudes de diffusion indépendantes.
+- Les offsets logarithmiques sont conservés lors de l'inversion.
+  Les opérations ultérieures en float64 restent soumises aux limites
+  de représentation numérique.
 
 Domaine
 -------
 Cette implémentation inter-horizons exige :
+
     M > 0
     0 < a < M
 
-Le cas a=0 est exclu : il ne possède pas l'horizon interne de Kerr
-non dégénéré requis par ce protocole.
+Le cas a=0 est exclu de ce protocole.
 """
 
 from __future__ import annotations
@@ -53,7 +57,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
+import tempfile
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -70,8 +76,11 @@ from kerr_radial import (
 
 
 # ============================================================================
-# CONSTANTES NUMÉRIQUES ET SEUILS
+# VERSION ET CONSTANTES NUMÉRIQUES
 # ============================================================================
+
+MODULE_VERSION = "2.1.0"
+RESULT_SCHEMA_VERSION = "2.1"
 
 K_MINUS_AFFINE_THRESHOLD: float = 1e-6
 
@@ -81,10 +90,9 @@ DEFAULT_ATOL: float = 1e-13
 DEFAULT_WRONSKIAN_TOLERANCE: float = 1e-6
 DEFAULT_AMPLITUDE_FLOOR: float = 1e-30
 
-FLOAT_EPSILON: float = np.finfo(np.float64).eps
-FLOAT_TINY: float = np.finfo(np.float64).tiny
-
-RESULT_SCHEMA_VERSION = "2.0"
+FLOAT_EPSILON = float(np.finfo(np.float64).eps)
+FLOAT_TINY = float(np.finfo(np.float64).tiny)
+FLOAT_MAX = float(np.finfo(np.float64).max)
 
 
 # ============================================================================
@@ -92,13 +100,22 @@ RESULT_SCHEMA_VERSION = "2.0"
 # ============================================================================
 
 def _finite_float(value: Any, name: str) -> float:
-    """Convertit une entrée en float et refuse NaN et infini."""
+    """
+    Convertit une valeur en float et refuse NaN et infini.
+
+    Les booléens sont refusés explicitement : bool est une sous-classe
+    de int en Python, mais ne constitue pas ici une entrée numérique
+    pertinente.
+    """
+    if isinstance(value, (bool, np.bool_)):
+        raise TypeError(f"{name} doit être un nombre réel, pas un booléen.")
+
     try:
         result = float(value)
     except (TypeError, ValueError, OverflowError) as exc:
         raise TypeError(f"{name} doit être numérique.") from exc
 
-    if not np.isfinite(result):
+    if not math.isfinite(result):
         raise ValueError(f"{name} doit être fini.")
 
     return result
@@ -109,8 +126,11 @@ def _validate_integer(
     name: str,
     minimum: Optional[int] = None,
 ) -> int:
-    """Valide un entier sans accepter silencieusement un nombre réel."""
-    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+    """Valide un entier sans conversion silencieuse d'un réel."""
+    if isinstance(value, (bool, np.bool_)):
+        raise TypeError(f"{name} doit être un entier.")
+
+    if not isinstance(value, (int, np.integer)):
         raise TypeError(f"{name} doit être un entier.")
 
     result = int(value)
@@ -122,37 +142,87 @@ def _validate_integer(
 
 
 def _validate_mode_numbers(l: int, m: int) -> Tuple[int, int]:
+    """Vérifie les contraintes sur les nombres quantiques."""
     l = _validate_integer(l, "l", minimum=0)
     m = _validate_integer(m, "m")
 
     if abs(m) > l:
         raise ValueError(
-            f"Les nombres quantiques doivent satisfaire |m| <= l "
+            "Les nombres quantiques doivent satisfaire |m| <= l "
             f"(l={l}, m={m})."
         )
 
     return l, m
 
 
+def _validate_positive_float(value: Any, name: str) -> float:
+    result = _finite_float(value, name)
+
+    if result <= 0.0:
+        raise ValueError(f"{name} doit être strictement positif.")
+
+    return result
+
+
+def _validate_nonnegative_float(value: Any, name: str) -> float:
+    result = _finite_float(value, name)
+
+    if result < 0.0:
+        raise ValueError(f"{name} doit être positif ou nul.")
+
+    return result
+
+
 def _validate_kerr_inter_horizon(params: KerrParameters) -> None:
     """
-    Vérifie que le système possède deux horizons distincts et non nuls.
+    Vérifie le domaine géométrique utilisé par le solveur.
 
-    Le spin nul est exclu car kappa_minus et Omega_H^- ne décrivent
-    alors pas l'horizon interne non dégénéré supposé par le protocole.
+    Le spin nul ne possède pas l'horizon interne de Kerr non dégénéré
+    requis par le protocole.
     """
     if not isinstance(params, KerrParameters):
-        raise TypeError("params doit être une instance de KerrParameters.")
-
-    if not (0.0 < params.a < params.M):
-        raise ValueError(
-            "Le calcul inter-horizons exige 0 < a < M. "
-            "Le cas a=0 ne possède pas l'horizon interne non dégénéré "
-            "utilisé dans ce modèle."
+        raise TypeError(
+            "params doit être une instance de KerrParameters."
         )
 
-    if params.horizon_gap <= 0.0:
-        raise ValueError("L'écart entre les horizons doit être positif.")
+    M = _finite_float(params.M, "M")
+    a = _finite_float(params.a, "a")
+
+    if M <= 0.0:
+        raise ValueError("M doit être strictement positif.")
+
+    if not (0.0 < a < M):
+        raise ValueError(
+            "L'intégration inter-horizons exige 0 < a < M. "
+            "Le cas a=0 est exclu de ce protocole."
+        )
+
+    gap = _finite_float(params.horizon_gap, "horizon_gap")
+
+    if gap <= 0.0:
+        raise ValueError(
+            "L'écart entre les horizons doit être strictement positif."
+        )
+
+
+def _validate_profile(
+    values: Any,
+    name: str,
+    expected_length: Optional[int] = None,
+) -> np.ndarray:
+    """Convertit un profil en tableau float64 unidimensionnel."""
+    array = np.asarray(values, dtype=np.float64)
+
+    if array.ndim != 1:
+        raise ValueError(f"{name} doit être un tableau unidimensionnel.")
+
+    if expected_length is not None and len(array) != expected_length:
+        raise ValueError(
+            f"{name} possède {len(array)} éléments ; "
+            f"{expected_length} étaient attendus."
+        )
+
+    return array
 
 
 # ============================================================================
@@ -164,49 +234,58 @@ def _invert_r_star_offsets(
     r_star: float,
 ) -> Tuple[float, float, float]:
     """
-    Inversion de r* -> (r, eps_minus, eps_plus).
+    Inverse r* et retourne :
 
-    La fonction utilise la variable logarithmique monotone définie
-    dans KerrParameters.r_from_r_star_detailed().
+        (r, eps_minus, eps_plus)
 
-    On ne choisit jamais la branche à partir du signe de r*.
+    L'inversion est effectuée par la variable logarithmique monotone
+    implémentée dans KerrParameters.
 
-    Retours
-    -------
-    r_val :
-        Rayon de Boyer-Lindquist représentable en float64.
-    eps_minus :
-        Distance r-r_-.
-    eps_plus :
-        Distance r_+-r.
+    Aucune branche n'est choisie à partir du signe de r*.
 
-    Limite :
-        eps_minus ou eps_plus peuvent être arrondis à zéro si leur
-        valeur est inférieure au plus petit nombre représentable.
-        Dans ce cas, les logarithmes restent accessibles par
-        r_from_r_star_detailed(), mais ne sont pas retournés ici.
+    Limite de représentation :
+    --------------------------
+    Les distances peuvent être arrondies à zéro si elles sont plus
+    petites que le plus petit nombre représentable en float64.
+
+    Les logarithmes des offsets restent accessibles dans le résultat
+    détaillé fourni par KerrParameters.
     """
     _validate_kerr_inter_horizon(params)
     r_star = _finite_float(r_star, "r_star")
 
     inverse = params.r_from_r_star_detailed(r_star)
 
-    if not np.isfinite(inverse.r):
-        raise FloatingPointError("L'inversion a produit un rayon non fini.")
+    if not bool(inverse.converged):
+        raise RuntimeError(
+            "L'inversion de r* n'a pas convergé : "
+            f"r*={r_star}, résidu={inverse.residual}."
+        )
 
-    if not np.isfinite(inverse.eps_minus):
-        raise FloatingPointError("eps_minus non fini.")
+    r_value = _finite_float(inverse.r, "r inverse")
+    eps_minus = _finite_float(
+        inverse.eps_minus,
+        "eps_minus",
+    )
+    eps_plus = _finite_float(
+        inverse.eps_plus,
+        "eps_plus",
+    )
 
-    if not np.isfinite(inverse.eps_plus):
-        raise FloatingPointError("eps_plus non fini.")
+    if eps_minus < 0.0 or eps_plus < 0.0:
+        raise ArithmeticError(
+            "Une distance d'horizon est négative."
+        )
 
-    if inverse.eps_minus < 0.0 or inverse.eps_plus < 0.0:
-        raise ArithmeticError("Une distance d'horizon est négative.")
+    if not (np.isfinite(inverse.residual)):
+        raise FloatingPointError(
+            "Le résidu de l'inversion n'est pas fini."
+        )
 
     return (
-        float(inverse.r),
-        float(inverse.eps_minus),
-        float(inverse.eps_plus),
+        float(r_value),
+        float(eps_minus),
+        float(eps_plus),
     )
 
 
@@ -225,66 +304,90 @@ def _potential_from_offsets(
     mu: float,
 ) -> float:
     """
-    Évalue le potentiel effectif W(r) en conservant :
+    Évalue le potentiel effectif W(r).
+
+    La quantité Delta est calculée sous la forme :
 
         Delta = -eps_plus * eps_minus
 
-    Cette forme évite de recalculer Delta par soustraction de deux
-    rayons presque égaux aux horizons.
+    Cette forme évite la soustraction de deux rayons presque égaux
+    aux horizons.
 
-    La structure du potentiel est conservée depuis le modèle initial.
+    La structure du potentiel initial est conservée :
+
+        W = U_kin - V_geom
+
+        U_kin =
+            [H_r² - Delta(mu² r² + lambda)] / (r²+a²)²
+
+        H_r = (r²+a²) omega - a m
+
+        V_geom =
+            Delta [
+                (2 M r - 2 a²)(r²+a²) + 3 a² Delta
+            ] / (r²+a²)^4
     """
     r = _finite_float(r, "r")
     eps_minus = _finite_float(eps_minus, "eps_minus")
     eps_plus = _finite_float(eps_plus, "eps_plus")
     omega = _finite_float(omega, "omega")
-    mu = _finite_float(mu, "mu")
+    mu = _validate_nonnegative_float(mu, "mu")
+
     l, m = _validate_mode_numbers(l, m)
 
-    if mu < 0.0:
-        raise ValueError("mu doit être positif ou nul.")
-
     if eps_minus < 0.0 or eps_plus < 0.0:
-        raise ValueError("Les offsets d'horizon doivent être positifs ou nuls.")
+        raise ValueError(
+            "Les offsets d'horizon doivent être positifs ou nuls."
+        )
+
+    if not isinstance(params, KerrParameters):
+        raise TypeError("params doit être une instance de KerrParameters.")
 
     a = float(params.a)
     M = float(params.M)
 
-    delta = -eps_plus * eps_minus
-    r2_a2 = r * r + a * a
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        delta = -eps_plus * eps_minus
+        r2_a2 = r * r + a * a
 
-    if r2_a2 <= 0.0:
-        raise ArithmeticError("r²+a² doit être strictement positif.")
+        if not np.isfinite(r2_a2) or r2_a2 <= 0.0:
+            raise FloatingPointError(
+                "La quantité r²+a² n'est pas représentable."
+            )
 
-    lam = float(
-        carter_separation_constant(
-            l=l,
-            m=m,
-            a=a,
-            omega=omega,
-            mu=mu,
+        lam = float(
+            carter_separation_constant(
+                l=l,
+                m=m,
+                a=a,
+                omega=omega,
+                mu=mu,
+            )
         )
-    )
 
-    H_r = r2_a2 * omega - a * m
+        H_r = r2_a2 * omega - a * m
 
-    U_kin = (
-        H_r**2 - delta * (mu**2 * r**2 + lam)
-    ) / (r2_a2**2)
+        U_kin = (
+            H_r**2
+            - delta * (mu**2 * r**2 + lam)
+        ) / (r2_a2**2)
 
-    V_geom = (
-        delta / (r2_a2**4)
-    ) * (
-        (2.0 * M * r - 2.0 * a**2) * r2_a2
-        + 3.0 * a**2 * delta
-    )
+        V_geom = (
+            delta
+            * (
+                (2.0 * M * r - 2.0 * a**2) * r2_a2
+                + 3.0 * a**2 * delta
+            )
+            / (r2_a2**4)
+        )
 
-    result = U_kin - V_geom
+        result = U_kin - V_geom
 
     if not np.isfinite(result):
         raise FloatingPointError(
             "Potentiel radial non fini : "
-            f"r={r}, eps_minus={eps_minus}, eps_plus={eps_plus}."
+            f"r={r}, eps_minus={eps_minus}, "
+            f"eps_plus={eps_plus}."
         )
 
     return float(result)
@@ -300,13 +403,18 @@ class ScatteringResult:
     Résultats complets de l'intégration radiale.
 
     A_in et A_out :
-        Amplitudes de diffusion uniquement lorsque la base plane
-        est utilisée.
+        amplitudes de diffusion lorsque asymptotic_basis='plane_wave'.
 
     En régime affine :
         A_in et A_out conservent les coefficients locaux historiques
-        pour compatibilité d'interface, mais ils ne doivent pas être
-        interprétés comme des amplitudes de diffusion.
+        pour compatibilité d'interface. Ils ne sont pas des amplitudes
+        de diffusion.
+
+    Wronskien :
+        wronskian_drift représente la dérive relative lorsque le flux
+        initial est suffisamment grand.
+
+        wronskian_absolute_drift fournit toujours la dérive absolue.
     """
 
     params: KerrParameters
@@ -345,16 +453,23 @@ class ScatteringResult:
     inversion_residual_max: float = float("nan")
     finite_potential_fraction: float = float("nan")
 
+    wronskian_absolute_drift: float = float("nan")
+    wronskian_initial: float = float("nan")
+    wronskian_final: float = float("nan")
+    wronskian_relative_defined: bool = False
+
     @property
     def is_high_quality(self) -> bool:
         """
         Indicateur logiciel conservateur.
 
-        Ce statut concerne uniquement la dérive du Wronskien et
-        la réussite du solveur. Il ne certifie pas le modèle physique.
+        Si le flux initial est presque nul, la dérive relative n'est
+        pas définie de manière fiable. Dans ce cas, cet indicateur
+        retourne False plutôt que de produire une validation artificielle.
         """
         return bool(
             self.solver_success
+            and self.wronskian_relative_defined
             and np.isfinite(self.wronskian_drift)
             and self.wronskian_drift < DEFAULT_WRONSKIAN_TOLERANCE
         )
@@ -362,6 +477,10 @@ class ScatteringResult:
     @property
     def has_plane_wave_projection(self) -> bool:
         return self.asymptotic_basis == "plane_wave"
+
+    @property
+    def has_affine_projection(self) -> bool:
+        return self.asymptotic_basis == "affine"
 
     def summary(self) -> str:
         """Résumé textuel destiné aux audits et journaux."""
@@ -374,7 +493,19 @@ class ScatteringResult:
             basis_note = "projection plane"
         else:
             ratio_str = "N/A"
-            basis_note = "base affine locale (pas d'amplitudes de diffusion)"
+            basis_note = "base affine locale"
+
+        drift_rel = (
+            f"{self.wronskian_drift:.3e}"
+            if np.isfinite(self.wronskian_drift)
+            else "N/A"
+        )
+
+        drift_abs = (
+            f"{self.wronskian_absolute_drift:.3e}"
+            if np.isfinite(self.wronskian_absolute_drift)
+            else "N/A"
+        )
 
         return (
             f"a/M={self.params.a/self.params.M:.6f} | "
@@ -383,7 +514,8 @@ class ScatteringResult:
             f"k_-={self.k_minus:+.6e} | "
             f"|A_out/A_in|={ratio_str} | "
             f"base={basis_note} | "
-            f"dérive Wronskien={self.wronskian_drift:.3e} | "
+            f"dérive W relative={drift_rel} | "
+            f"dérive W absolue={drift_abs} | "
             f"nfev={self.solver_nfev}"
         )
 
@@ -412,20 +544,27 @@ def integrate_carter_radial(
     avec DOP853.
 
     Condition initiale :
-        psi(r*_min) = exp(-i k_+ r*_min)
+
+        psi(r*_min)  = exp(-i k_+ r*_min)
         psi'(r*_min) = -i k_+ psi(r*_min)
 
     La convention temporelle correspondante doit être conservée
     lors de toute comparaison avec une autre convention de Fourier.
+
+    Les valeurs de r* sont ordonnées de r_star_min vers r_star_max.
+    Dans le domaine inter-horizons retenu, cette progression conduit
+    de la proximité de r_+ vers la proximité de r_-.
     """
     _validate_kerr_inter_horizon(params)
 
     omega = _finite_float(omega, "omega")
-    mu = _finite_float(mu, "mu")
+    mu = _validate_nonnegative_float(mu, "mu")
+
     r_star_min = _finite_float(r_star_min, "r_star_min")
     r_star_max = _finite_float(r_star_max, "r_star_max")
-    rtol = _finite_float(rtol, "rtol")
-    atol = _finite_float(atol, "atol")
+
+    rtol = _validate_positive_float(rtol, "rtol")
+    atol = _validate_positive_float(atol, "atol")
 
     l, m = _validate_mode_numbers(l, m)
 
@@ -435,25 +574,39 @@ def integrate_carter_radial(
         minimum=20,
     )
 
-    if mu < 0.0:
-        raise ValueError("La masse scalaire mu doit être positive ou nulle.")
-
     if r_star_min >= r_star_max:
         raise ValueError(
             "r_star_min doit être strictement inférieur à r_star_max."
         )
 
-    if rtol <= 0.0 or atol <= 0.0:
-        raise ValueError("rtol et atol doivent être strictement positifs.")
+    # ------------------------------------------------------------------
+    # Nombres d'onde aux horizons.
+    # ------------------------------------------------------------------
 
-    k_plus = float(omega - m * params.omega_H_plus)
-    k_minus = float(omega - m * params.omega_H_minus)
+    k_plus = float(
+        omega - m * params.omega_H_plus
+    )
+
+    k_minus = float(
+        omega - m * params.omega_H_minus
+    )
+
+    if not np.isfinite(k_plus) or not np.isfinite(k_minus):
+        raise FloatingPointError(
+            "Les nombres d'onde aux horizons ne sont pas finis."
+        )
 
     # ------------------------------------------------------------------
-    # Condition initiale : mode entrant à l'horizon externe.
+    # Condition initiale.
     # ------------------------------------------------------------------
 
     phase_init = -k_plus * r_star_min
+
+    if not np.isfinite(phase_init):
+        raise FloatingPointError(
+            "La phase initiale n'est pas représentable."
+        )
+
     psi0 = np.exp(1j * phase_init)
     dpsi0 = -1j * k_plus * psi0
 
@@ -467,28 +620,52 @@ def integrate_carter_radial(
         dtype=np.float64,
     )
 
+    if not np.all(np.isfinite(y0)):
+        raise FloatingPointError(
+            "La condition initiale contient des valeurs non finies."
+        )
+
     # ------------------------------------------------------------------
-    # Équation différentielle.
+    # Inversion de r* avec cache.
     # ------------------------------------------------------------------
 
-    inversion_cache: Dict[float, Tuple[float, float, float]] = {}
+    inversion_cache: Dict[
+        float,
+        Tuple[float, float, float],
+    ] = {}
 
-    def get_offsets(r_star_value: float) -> Tuple[float, float, float]:
+    def get_offsets(
+        r_star_value: float,
+    ) -> Tuple[float, float, float]:
         key = float(r_star_value)
 
-        if key not in inversion_cache:
-            inversion_cache[key] = _invert_r_star_offsets(
+        cached = inversion_cache.get(key)
+
+        if cached is None:
+            cached = _invert_r_star_offsets(
                 params,
                 key,
             )
+            inversion_cache[key] = cached
 
-        return inversion_cache[key]
+        return cached
+
+    # ------------------------------------------------------------------
+    # Équation différentielle réelle équivalente.
+    # ------------------------------------------------------------------
 
     def rhs(
         r_star_value: float,
         y_vec: np.ndarray,
     ) -> np.ndarray:
-        r_val, eps_minus, eps_plus = get_offsets(r_star_value)
+        if not np.all(np.isfinite(y_vec)):
+            raise FloatingPointError(
+                "Le vecteur d'état contient des valeurs non finies."
+            )
+
+        r_val, eps_minus, eps_plus = get_offsets(
+            float(r_star_value)
+        )
 
         W_val = _potential_from_offsets(
             r=r_val,
@@ -501,7 +678,7 @@ def integrate_carter_radial(
             mu=mu,
         )
 
-        return np.asarray(
+        derivative = np.asarray(
             [
                 y_vec[2],
                 y_vec[3],
@@ -511,12 +688,24 @@ def integrate_carter_radial(
             dtype=np.float64,
         )
 
+        if not np.all(np.isfinite(derivative)):
+            raise FloatingPointError(
+                f"Dérivée non finie au point r*={r_star_value}."
+            )
+
+        return derivative
+
     r_star_eval = np.linspace(
         r_star_min,
         r_star_max,
         num_points,
         dtype=np.float64,
     )
+
+    if not np.all(np.diff(r_star_eval) > 0.0):
+        raise RuntimeError(
+            "La grille r* n'est pas strictement croissante."
+        )
 
     # ------------------------------------------------------------------
     # Solveur DOP853.
@@ -539,10 +728,21 @@ def integrate_carter_radial(
             f"{sol.message}"
         )
 
-    if sol.y.shape[1] != num_points:
+    if sol.y.ndim != 2:
         raise RuntimeError(
-            "Le solveur n'a pas retourné le nombre de points demandé : "
-            f"{sol.y.shape[1]} au lieu de {num_points}."
+            "Le solveur a retourné un tableau d'état de dimension inattendue."
+        )
+
+    if sol.y.shape != (4, num_points):
+        raise RuntimeError(
+            "Dimension de sortie incorrecte : "
+            f"{sol.y.shape}, attendu (4, {num_points})."
+        )
+
+    if len(sol.t) != num_points:
+        raise RuntimeError(
+            "Nombre de points retournés incorrect : "
+            f"{len(sol.t)} au lieu de {num_points}."
         )
 
     if not np.all(np.isfinite(sol.y)):
@@ -550,12 +750,38 @@ def integrate_carter_radial(
             "Le solveur a produit des valeurs non finies."
         )
 
+    if not np.all(np.isfinite(sol.t)):
+        raise FloatingPointError(
+            "La grille de sortie contient des valeurs non finies."
+        )
+
     # ------------------------------------------------------------------
     # Reconstruction des fonctions complexes.
     # ------------------------------------------------------------------
 
-    psi_arr = sol.y[0] + 1j * sol.y[1]
-    dpsi_arr = sol.y[2] + 1j * sol.y[3]
+    psi_arr = (
+        sol.y[0]
+        + 1j * sol.y[1]
+    )
+
+    dpsi_arr = (
+        sol.y[2]
+        + 1j * sol.y[3]
+    )
+
+    if not (
+        np.all(np.isfinite(psi_arr.real))
+        and np.all(np.isfinite(psi_arr.imag))
+        and np.all(np.isfinite(dpsi_arr.real))
+        and np.all(np.isfinite(dpsi_arr.imag))
+    ):
+        raise FloatingPointError(
+            "La reconstruction complexe contient des valeurs non finies."
+        )
+
+    # ------------------------------------------------------------------
+    # Reconstruction des offsets.
+    # ------------------------------------------------------------------
 
     inversions = [
         get_offsets(float(rs))
@@ -577,8 +803,30 @@ def integrate_carter_radial(
         dtype=np.float64,
     )
 
-    if np.any(eps_minus_arr < 0.0) or np.any(eps_plus_arr < 0.0):
-        raise ArithmeticError("Offsets négatifs détectés après inversion.")
+    if not (
+        np.all(np.isfinite(r_arr))
+        and np.all(np.isfinite(eps_minus_arr))
+        and np.all(np.isfinite(eps_plus_arr))
+    ):
+        raise FloatingPointError(
+            "Les profils géométriques reconstruits ne sont pas finis."
+        )
+
+    if np.any(eps_minus_arr < 0.0):
+        raise ArithmeticError(
+            "Des offsets eps_minus négatifs ont été détectés."
+        )
+
+    if np.any(eps_plus_arr < 0.0):
+        raise ArithmeticError(
+            "Des offsets eps_plus négatifs ont été détectés."
+        )
+
+    if not np.all(np.diff(r_arr) < 0.0):
+        raise ArithmeticError(
+            "Le rayon r ne décroît pas strictement avec la grille r*. "
+            "Vérifier la convention de tortue et l'inversion."
+        )
 
     # ------------------------------------------------------------------
     # Résidus d'inversion.
@@ -589,12 +837,22 @@ def integrate_carter_radial(
         for rs in sol.t
     ]
 
+    residuals = np.asarray(
+        [abs(float(item.residual)) for item in inverse_details],
+        dtype=np.float64,
+    )
+
+    if not np.all(np.isfinite(residuals)):
+        raise FloatingPointError(
+            "Les résidus d'inversion contiennent des valeurs non finies."
+        )
+
     inversion_residual_max = float(
-        max(abs(item.residual) for item in inverse_details)
+        np.max(residuals)
     )
 
     # ------------------------------------------------------------------
-    # Potentiel sur la grille.
+    # Potentiel radial sur la grille.
     # ------------------------------------------------------------------
 
     W_arr = np.asarray(
@@ -622,31 +880,76 @@ def integrate_carter_radial(
         np.mean(np.isfinite(W_arr))
     )
 
-    if finite_potential_fraction < 1.0:
+    if finite_potential_fraction != 1.0:
         raise FloatingPointError(
             "Le potentiel radial contient des valeurs non finies."
         )
 
     # ------------------------------------------------------------------
-    # Wronskien et conservation du flux.
+    # Wronskien.
+    #
+    # Pour une équation réelle :
+    #
+    # W = Im(conj(psi) * dpsi/dr*)
+    #
+    # est constant.
+    #
+    # La dérive relative n'est pas pertinente lorsque le flux initial
+    # est nul ou trop proche de zéro. La dérive absolue reste disponible.
     # ------------------------------------------------------------------
 
     wronskian_series = np.imag(
         np.conj(psi_arr) * dpsi_arr
     )
 
-    w_init = float(wronskian_series[0])
-    w_scale = max(abs(w_init), 1e-14)
+    if not np.all(np.isfinite(wronskian_series)):
+        raise FloatingPointError(
+            "Le Wronskien contient des valeurs non finies."
+        )
 
-    wronskian_drift = float(
-        np.max(np.abs(wronskian_series - w_init)) / w_scale
+    w_init = float(wronskian_series[0])
+    w_final = float(wronskian_series[-1])
+
+    wronskian_absolute_drift = float(
+        np.max(
+            np.abs(wronskian_series - w_init)
+        )
     )
 
-    if not np.isfinite(wronskian_drift):
-        raise FloatingPointError("Dérive du Wronskien non finie.")
+    wronskian_scale = float(
+        max(
+            np.max(np.abs(wronskian_series)),
+            abs(w_init),
+            abs(w_final),
+        )
+    )
+
+    # Seuil de définition du rapport relatif.
+    relative_floor = (
+        100.0
+        * FLOAT_EPSILON
+        * max(1.0, float(np.max(np.abs(psi_arr))) *
+              float(np.max(np.abs(dpsi_arr))))
+    )
+
+    wronskian_relative_defined = bool(
+        abs(w_init) > relative_floor
+    )
+
+    if wronskian_relative_defined:
+        wronskian_drift = float(
+            wronskian_absolute_drift / abs(w_init)
+        )
+    else:
+        wronskian_drift = float("nan")
+
+    if not np.isfinite(wronskian_absolute_drift):
+        raise FloatingPointError(
+            "La dérive absolue du Wronskien n'est pas finie."
+        )
 
     # ------------------------------------------------------------------
-    # Projection asymptotique au voisinage de l'horizon interne.
+    # Projection asymptotique près de l'horizon interne.
     # ------------------------------------------------------------------
 
     rs_end = float(sol.t[-1])
@@ -654,19 +957,51 @@ def integrate_carter_radial(
     dpsi_end = complex(dpsi_arr[-1])
 
     if abs(k_minus) >= K_MINUS_AFFINE_THRESHOLD:
-        # Décomposition :
-        # psi = A_in exp(-i k_- r*) + A_out exp(+i k_- r*)
-        A_in = (
-            0.5
-            * (psi_end + 1j * dpsi_end / k_minus)
-            * np.exp(1j * k_minus * rs_end)
-        )
 
-        A_out = (
-            0.5
-            * (psi_end - 1j * dpsi_end / k_minus)
-            * np.exp(-1j * k_minus * rs_end)
-        )
+        # Décomposition :
+        #
+        # psi = A_in exp(-i k_- r*)
+        #     + A_out exp(+i k_- r*)
+        #
+        # A_in =
+        #  1/2 (psi + i psi'/k_-) exp(+i k_- r*)
+        #
+        # A_out =
+        #  1/2 (psi - i psi'/k_-) exp(-i k_- r*)
+
+        with np.errstate(
+            divide="ignore",
+            invalid="ignore",
+            over="ignore",
+        ):
+            A_in = (
+                0.5
+                * (
+                    psi_end
+                    + 1j * dpsi_end / k_minus
+                )
+                * np.exp(1j * k_minus * rs_end)
+            )
+
+            A_out = (
+                0.5
+                * (
+                    psi_end
+                    - 1j * dpsi_end / k_minus
+                )
+                * np.exp(-1j * k_minus * rs_end)
+            )
+
+        if not (
+            np.isfinite(A_in.real)
+            and np.isfinite(A_in.imag)
+            and np.isfinite(A_out.real)
+            and np.isfinite(A_out.imag)
+        ):
+            raise FloatingPointError(
+                "La projection en ondes planes a produit "
+                "des coefficients non finis."
+            )
 
         amplitude_in_abs = float(abs(A_in))
         amplitude_out_abs = float(abs(A_out))
@@ -675,7 +1010,13 @@ def integrate_carter_radial(
             reflection_ratio = float(
                 amplitude_out_abs / amplitude_in_abs
             )
-            projection_status = "plane_wave_projection"
+
+            if np.isfinite(reflection_ratio):
+                projection_status = "plane_wave_projection"
+            else:
+                reflection_ratio = float("nan")
+                projection_status = "non_finite_reflection_ratio"
+
         else:
             reflection_ratio = float("nan")
             projection_status = "incident_amplitude_below_floor"
@@ -683,16 +1024,22 @@ def integrate_carter_radial(
         asymptotic_basis = "plane_wave"
 
     else:
-        # k_- -> 0 :
-        # approximation locale psi(r*) ~ C0 + C1*r*.
+
+        # Régime critique :
         #
-        # Ces coefficients ne sont PAS les amplitudes A_in/A_out
-        # d'une décomposition en ondes planes.
+        # psi(r*) ~ C0 + C1 r*
+        #
+        # C1 = psi'
+        # C0 = psi - r* psi'
+        #
+        # Ces coefficients sont locaux et affines.
+        # Ils ne sont pas des amplitudes de diffusion.
+
         C1 = dpsi_end
         C0 = psi_end - C1 * rs_end
 
-        A_in = C0
-        A_out = C1
+        A_in = complex(C0)
+        A_out = complex(C1)
 
         amplitude_in_abs = float(abs(C0))
         amplitude_out_abs = float(abs(C1))
@@ -701,34 +1048,53 @@ def integrate_carter_radial(
         asymptotic_basis = "affine"
         projection_status = "local_affine_coefficients_only"
 
+    # ------------------------------------------------------------------
+    # Construction du résultat.
+    # ------------------------------------------------------------------
+
     return ScatteringResult(
         params=params,
-        omega=omega,
-        l=l,
-        m=m,
-        mu=mu,
-        k_plus=k_plus,
-        k_minus=k_minus,
+        omega=float(omega),
+        l=int(l),
+        m=int(m),
+        mu=float(mu),
+
+        k_plus=float(k_plus),
+        k_minus=float(k_minus),
+
         A_in=complex(A_in),
         A_out=complex(A_out),
         reflection_ratio=float(reflection_ratio),
+
         r_star_grid=np.asarray(sol.t, dtype=np.float64),
         r_grid=r_arr,
         psi=np.asarray(psi_arr, dtype=np.complex128),
         dpsi_drstar=np.asarray(dpsi_arr, dtype=np.complex128),
+
         eps_minus_grid=eps_minus_arr,
         eps_plus_grid=eps_plus_arr,
         W_potential=W_arr,
-        wronskian_drift=wronskian_drift,
+
+        wronskian_drift=float(wronskian_drift),
         asymptotic_basis=asymptotic_basis,
+
         solver_success=bool(sol.success),
         solver_message=str(sol.message),
         solver_nfev=int(sol.nfev),
+
         projection_status=projection_status,
-        amplitude_in_abs=amplitude_in_abs,
-        amplitude_out_abs=amplitude_out_abs,
-        inversion_residual_max=inversion_residual_max,
-        finite_potential_fraction=finite_potential_fraction,
+        amplitude_in_abs=float(amplitude_in_abs),
+        amplitude_out_abs=float(amplitude_out_abs),
+
+        inversion_residual_max=float(inversion_residual_max),
+        finite_potential_fraction=float(finite_potential_fraction),
+
+        wronskian_absolute_drift=float(
+            wronskian_absolute_drift
+        ),
+        wronskian_initial=float(w_init),
+        wronskian_final=float(w_final),
+        wronskian_relative_defined=wronskian_relative_defined,
     )
 
 
@@ -748,70 +1114,145 @@ def compute_conformal_factor_profile(
         Q/m²
         Omega² = 1 + Q/m²
 
-    le long de la grille radiale.
-
-    La transformation conservée est :
+    Transformation conservée :
 
         R_amp = |psi| / sqrt(r²+a²)
 
-    et la construction du terme radial utilise :
+    Le terme radial utilise :
 
         Box(R_amp)/R_amp
 
-    Les points où Delta est nul ou non représentable peuvent produire
-    des valeurs non finies. Ils sont alors signalés par NaN, sans
-    remplacement arbitraire par une valeur finie.
+    Les points où l'amplitude est trop faible, où Delta est nul
+    ou où une opération devient non représentable sont retournés
+    sous forme de NaN.
 
-    Cette fonction conserve la définition du modèle fourni. La
-    signification physique de cette construction dépend de la
-    convention de champ et de la métrique conforme adoptée.
+    Aucun plancher artificiel n'est appliqué à l'amplitude pour
+    fabriquer une valeur finie au voisinage d'un nœud.
+
+    Limite :
+        La signification physique de cette construction dépend de
+        la définition du champ, de la métrique et de l'opérateur
+        conforme retenus dans le modèle.
     """
     if not isinstance(res, ScatteringResult):
-        raise TypeError("res doit être une instance de ScatteringResult.")
+        raise TypeError(
+            "res doit être une instance de ScatteringResult."
+        )
 
     theta = _finite_float(theta, "theta")
-    hbar_over_m = _finite_float(hbar_over_m, "hbar_over_m")
+    hbar_over_m = _validate_nonnegative_float(
+        hbar_over_m,
+        "hbar_over_m",
+    )
 
     if not (0.0 <= theta <= np.pi):
-        raise ValueError("theta doit appartenir à [0, pi].")
+        raise ValueError(
+            "theta doit appartenir à [0, pi]."
+        )
 
-    if hbar_over_m < 0.0:
-        raise ValueError("hbar_over_m doit être positif ou nul.")
+    if not isinstance(include_angular_term, (bool, np.bool_)):
+        raise TypeError(
+            "include_angular_term doit être booléen."
+        )
 
     p = res.params
-    r = np.asarray(res.r_grid, dtype=np.float64)
-    psi = np.asarray(res.psi, dtype=np.complex128)
-    dpsi = np.asarray(res.dpsi_drstar, dtype=np.complex128)
 
-    if r.ndim != 1 or psi.ndim != 1 or dpsi.ndim != 1:
-        raise ValueError("Les profils doivent être unidimensionnels.")
+    r = _validate_profile(
+        res.r_grid,
+        "r_grid",
+    )
 
-    if not (len(r) == len(psi) == len(dpsi)):
-        raise ValueError("Les profils radiaux doivent avoir la même longueur.")
+    psi = np.asarray(
+        res.psi,
+        dtype=np.complex128,
+    )
+
+    dpsi = np.asarray(
+        res.dpsi_drstar,
+        dtype=np.complex128,
+    )
+
+    if psi.ndim != 1 or dpsi.ndim != 1:
+        raise ValueError(
+            "psi et dpsi_drstar doivent être unidimensionnels."
+        )
+
+    if not (
+        len(r) == len(psi) == len(dpsi)
+    ):
+        raise ValueError(
+            "Les profils radiaux doivent avoir la même longueur."
+        )
 
     if len(r) < 3:
-        raise ValueError("Au moins trois points radiaux sont nécessaires.")
+        raise ValueError(
+            "Au moins trois points radiaux sont nécessaires."
+        )
+
+    if not (
+        np.all(np.isfinite(r))
+        and np.all(np.isfinite(psi.real))
+        and np.all(np.isfinite(psi.imag))
+        and np.all(np.isfinite(dpsi.real))
+        and np.all(np.isfinite(dpsi.imag))
+    ):
+        raise FloatingPointError(
+            "Les profils d'entrée contiennent des valeurs non finies."
+        )
 
     a = float(p.a)
     M = float(p.M)
+
+    # ------------------------------------------------------------------
+    # Delta.
+    # ------------------------------------------------------------------
 
     if (
         res.eps_minus_grid is not None
         and res.eps_plus_grid is not None
     ):
-        eps_minus = np.asarray(res.eps_minus_grid, dtype=np.float64)
-        eps_plus = np.asarray(res.eps_plus_grid, dtype=np.float64)
+        eps_minus = _validate_profile(
+            res.eps_minus_grid,
+            "eps_minus_grid",
+            expected_length=len(r),
+        )
 
-        if len(eps_minus) != len(r) or len(eps_plus) != len(r):
-            raise ValueError("Les offsets et la grille radiale sont incompatibles.")
+        eps_plus = _validate_profile(
+            res.eps_plus_grid,
+            "eps_plus_grid",
+            expected_length=len(r),
+        )
 
-        delta = -eps_minus * eps_plus
+        if np.any(eps_minus < 0.0) or np.any(eps_plus < 0.0):
+            raise ArithmeticError(
+                "Des offsets négatifs sont présents."
+            )
+
+        with np.errstate(over="ignore", invalid="ignore"):
+            delta = -eps_minus * eps_plus
 
     else:
-        delta = (r - p.r_plus) * (r - p.r_minus)
+        with np.errstate(over="ignore", invalid="ignore"):
+            delta = (
+                (r - p.r_plus)
+                * (r - p.r_minus)
+            )
+
+    if not np.all(np.isfinite(delta)):
+        raise FloatingPointError(
+            "Delta contient des valeurs non représentables."
+        )
+
+    # ------------------------------------------------------------------
+    # Potentiel W.
+    # ------------------------------------------------------------------
 
     if res.W_potential is not None:
-        W_arr = np.asarray(res.W_potential, dtype=np.float64)
+        W_arr = _validate_profile(
+            res.W_potential,
+            "W_potential",
+            expected_length=len(r),
+        )
     else:
         W_arr = np.asarray(
             [
@@ -828,30 +1269,40 @@ def compute_conformal_factor_profile(
             dtype=np.float64,
         )
 
-    if len(W_arr) != len(r):
-        raise ValueError("W_potential et r_grid doivent avoir la même longueur.")
+    if not np.all(np.isfinite(W_arr)):
+        raise FloatingPointError(
+            "W_potential contient des valeurs non finies."
+        )
 
     # ------------------------------------------------------------------
-    # Dérivées de l'amplitude de psi.
+    # Amplitude de psi et dérivées.
     # ------------------------------------------------------------------
 
     amplitude = np.abs(psi)
+
     amplitude_valid = (
         np.isfinite(amplitude)
         & (amplitude > DEFAULT_AMPLITUDE_FLOOR)
     )
 
-    A_amp = np.where(
-        amplitude_valid,
-        amplitude,
+    A_amp = np.full(
+        len(r),
         np.nan,
+        dtype=np.float64,
     )
+
+    A_amp[amplitude_valid] = amplitude[amplitude_valid]
 
     d2psi = -W_arr * psi
 
-    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+    with np.errstate(
+        divide="ignore",
+        invalid="ignore",
+        over="ignore",
+    ):
         dA_drstar = (
-            np.real(np.conj(psi) * dpsi) / A_amp
+            np.real(np.conj(psi) * dpsi)
+            / A_amp
         )
 
         d2A_drstar2 = (
@@ -862,44 +1313,65 @@ def compute_conformal_factor_profile(
 
     # ------------------------------------------------------------------
     # Transformation r <-> r*.
+    #
+    # dr/dr* = Delta/(r²+a²)
+    #
+    # d²r/dr*² =
+    # Delta [(2r-2M)(r²+a²)-2r Delta] / (r²+a²)^3
     # ------------------------------------------------------------------
 
-    r2_a2 = r**2 + a**2
+    with np.errstate(
+        divide="ignore",
+        invalid="ignore",
+        over="ignore",
+    ):
+        r2_a2 = r**2 + a**2
 
-    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         dr_drstar = delta / r2_a2
 
         d2r_drstar2 = (
-            dr_drstar
+            delta
             * (
                 (2.0 * r - 2.0 * M) * r2_a2
                 - 2.0 * r * delta
             )
-            / (r2_a2**2)
+            / (r2_a2**3)
         )
 
     # ------------------------------------------------------------------
-    # Transformation d'amplitude radiale.
+    # Transformation de l'amplitude radiale.
+    #
+    # f(r) = (r²+a²)^(-1/2)
+    # R_amp = A_amp * f
     # ------------------------------------------------------------------
 
-    f = r2_a2**(-0.5)
+    with np.errstate(
+        divide="ignore",
+        invalid="ignore",
+        over="ignore",
+    ):
+        f = r2_a2**(-0.5)
 
-    df_dr = -r * r2_a2**(-1.5)
+        df_dr = (
+            -r * r2_a2**(-1.5)
+        )
 
-    d2f_dr2 = (
-        2.0 * r**2 - a**2
-    ) * r2_a2**(-2.5)
+        d2f_dr2 = (
+            (2.0 * r**2 - a**2)
+            * r2_a2**(-2.5)
+        )
 
-    df_drstar = df_dr * dr_drstar
+        df_drstar = (
+            df_dr * dr_drstar
+        )
 
-    d2f_drstar2 = (
-        d2f_dr2 * dr_drstar**2
-        + df_dr * d2r_drstar2
-    )
+        d2f_drstar2 = (
+            d2f_dr2 * dr_drstar**2
+            + df_dr * d2r_drstar2
+        )
 
-    R_amp = A_amp * f
+        R_amp = A_amp * f
 
-    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         dR_drstar = (
             dA_drstar * f
             + A_amp * df_drstar
@@ -915,22 +1387,33 @@ def compute_conformal_factor_profile(
     # Opérateur radial.
     #
     # d/dr (Delta dR/dr)
-    # = (r²+a²)²/Delta * d²R/dr*² + 2r*dR/dr*
     #
-    # Cette forme devient singulière lorsque Delta tend vers zéro.
-    # On conserve explicitement cette singularité numérique.
+    # = (r²+a²)²/Delta * d²R/dr*²
+    #   + 2r*dR/dr*
+    #
+    # La formule devient singulière lorsque Delta tend vers zéro.
+    # Cette singularité est conservée et signalée par NaN/inf.
     # ------------------------------------------------------------------
 
-    sigma = r**2 + a**2 * np.cos(theta)**2
+    with np.errstate(
+        divide="ignore",
+        invalid="ignore",
+        over="ignore",
+    ):
+        sigma = (
+            r**2
+            + a**2 * np.cos(theta)**2
+        )
 
-    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         d_delta_dR = (
-            (r2_a2**2 / delta) * d2R_drstar2
+            (r2_a2**2 / delta)
+            * d2R_drstar2
             + 2.0 * r * dR_drstar
         )
 
         box_R_over_R = (
-            d_delta_dR / (sigma * R_amp)
+            d_delta_dR
+            / (sigma * R_amp)
         )
 
     # ------------------------------------------------------------------
@@ -945,12 +1428,14 @@ def compute_conformal_factor_profile(
                 "Le terme angulaire exige sin(theta) non nul."
             )
 
-        lam = carter_separation_constant(
-            res.l,
-            res.m,
-            a,
-            res.omega,
-            res.mu,
+        lam = float(
+            carter_separation_constant(
+                res.l,
+                res.m,
+                a,
+                res.omega,
+                res.mu,
+            )
         )
 
         angular_eig = (
@@ -961,20 +1446,44 @@ def compute_conformal_factor_profile(
             - res.m**2 / sin_theta**2
         )
 
-        box_R_over_R = box_R_over_R - angular_eig / sigma
+        with np.errstate(
+            divide="ignore",
+            invalid="ignore",
+            over="ignore",
+        ):
+            box_R_over_R = (
+                box_R_over_R
+                - angular_eig / sigma
+            )
 
     # ------------------------------------------------------------------
     # Potentiel quantique et facteur conforme.
     # ------------------------------------------------------------------
 
-    Q_over_m2 = -(hbar_over_m**2) * box_R_over_R
-    omega_sq = 1.0 + Q_over_m2
+    with np.errstate(
+        divide="ignore",
+        invalid="ignore",
+        over="ignore",
+    ):
+        Q_over_m2 = (
+            -(hbar_over_m**2)
+            * box_R_over_R
+        )
 
-    Q_over_m2 = np.asarray(Q_over_m2, dtype=np.float64)
-    omega_sq = np.asarray(omega_sq, dtype=np.float64)
+        omega_sq = (
+            1.0 + Q_over_m2
+        )
 
-    # Les valeurs non finies sont conservées comme NaN pour éviter
-    # qu'un export ou un graphique les présente comme des résultats.
+    Q_over_m2 = np.asarray(
+        Q_over_m2,
+        dtype=np.float64,
+    )
+
+    omega_sq = np.asarray(
+        omega_sq,
+        dtype=np.float64,
+    )
+
     Q_over_m2[~np.isfinite(Q_over_m2)] = np.nan
     omega_sq[~np.isfinite(omega_sq)] = np.nan
 
@@ -990,40 +1499,78 @@ def count_sign_changes(
     atol: float = 1e-12,
 ) -> int:
     """
-    Compte les changements de signe après filtrage des valeurs proches
-    de zéro.
+    Compte les changements de signe détectables.
 
-    Les valeurs non finies sont ignorées. Les zéros tangents et les
-    racines multiples sans changement de signe ne sont pas comptés.
+    Convention :
+    - les valeurs non finies séparent les segments ;
+    - les valeurs de module <= atol sont considérées comme nulles ;
+    - les zéros sont ignorés dans le comptage ;
+    - un zéro tangent sans changement de signe n'est pas compté ;
+    - aucun changement de signe n'est compté à travers une lacune
+      de données non finies.
+
+    Cette fonction compte des changements de signe échantillonnés,
+    pas le nombre mathématique exact de racines.
     """
-    atol = _finite_float(atol, "atol")
-
-    if atol < 0.0:
-        raise ValueError("atol doit être positif ou nul.")
-
-    values = np.asarray(arr, dtype=np.float64)
-
-    if values.ndim != 1:
-        raise ValueError("arr doit être un tableau unidimensionnel.")
-
-    finite_values = values[np.isfinite(values)]
-
-    if finite_values.size < 2:
-        return 0
-
-    signs = np.sign(finite_values)
-    signs[np.abs(finite_values) <= atol] = 0.0
-
-    nonzero_signs = signs[signs != 0.0]
-
-    if nonzero_signs.size < 2:
-        return 0
-
-    return int(
-        np.count_nonzero(
-            np.diff(nonzero_signs) != 0.0
-        )
+    atol = _validate_nonnegative_float(
+        atol,
+        "atol",
     )
+
+    values = _validate_profile(
+        arr,
+        "arr",
+    )
+
+    total = 0
+
+    finite_mask = np.isfinite(values)
+
+    # Déterminer les segments contigus de valeurs finies.
+    indices = np.flatnonzero(finite_mask)
+
+    if indices.size < 2:
+        return 0
+
+    segment_start = int(indices[0])
+    previous_index = int(indices[0])
+
+    segments = []
+
+    for index_value in indices[1:]:
+        index = int(index_value)
+
+        if index != previous_index + 1:
+            segments.append(
+                (segment_start, previous_index + 1)
+            )
+            segment_start = index
+
+        previous_index = index
+
+    segments.append(
+        (segment_start, previous_index + 1)
+    )
+
+    for start, stop in segments:
+        segment = values[start:stop]
+
+        if segment.size < 2:
+            continue
+
+        signs = np.sign(segment)
+        signs[np.abs(segment) <= atol] = 0.0
+
+        nonzero = signs[signs != 0.0]
+
+        if nonzero.size >= 2:
+            total += int(
+                np.count_nonzero(
+                    np.diff(nonzero) != 0.0
+                )
+            )
+
+    return int(total)
 
 
 # ============================================================================
@@ -1039,69 +1586,107 @@ def locate_first_zero_offset(
     Localise par interpolation linéaire le premier zéro détectable.
 
     Retour :
-        r_zero-r_ref
+        r_zero - r_ref
 
-    Retourne NaN lorsqu'aucun changement de signe n'est détecté.
+    Retourne NaN lorsqu'aucun zéro n'est détecté.
 
-    Limite :
-        l'interpolation linéaire fournit une approximation dépendante
-        du maillage. Elle ne localise pas les zéros tangents.
+    Les segments non finis ne sont jamais raccordés artificiellement.
+
+    Limites :
+    - un zéro tangent sans changement de signe n'est pas détecté ;
+    - l'interpolation linéaire dépend du maillage ;
+    - un zéro exactement échantillonné est retourné directement.
     """
-    r_ref = _finite_float(r_ref, "r_ref")
-
-    r = np.asarray(r_grid, dtype=np.float64)
-    y = np.asarray(values, dtype=np.float64)
-
-    if r.ndim != 1 or y.ndim != 1:
-        raise ValueError("r_grid et values doivent être unidimensionnels.")
-
-    if len(r) != len(y):
-        raise ValueError("r_grid et values doivent avoir la même longueur.")
-
-    if len(r) < 2:
-        return float("nan")
-
-    valid = np.isfinite(r) & np.isfinite(y)
-
-    r = r[valid]
-    y = y[valid]
-
-    if len(r) < 2:
-        return float("nan")
-
-    if np.any(np.diff(r) < 0.0):
-        raise ValueError("r_grid doit être monotone croissante.")
-
-    # Un zéro échantillonné exactement est prioritaire.
-    exact_zero_indices = np.flatnonzero(y == 0.0)
-
-    if exact_zero_indices.size:
-        return float(r[int(exact_zero_indices[0])] - r_ref)
-
-    sign_changes = np.flatnonzero(
-        np.signbit(y[:-1]) != np.signbit(y[1:])
+    r_ref = _finite_float(
+        r_ref,
+        "r_ref",
     )
 
-    if sign_changes.size == 0:
+    r = _validate_profile(
+        r_grid,
+        "r_grid",
+    )
+
+    y = _validate_profile(
+        values,
+        "values",
+        expected_length=len(r),
+    )
+
+    if len(r) < 2:
         return float("nan")
 
-    index = int(sign_changes[0])
+    if not np.all(np.isfinite(r)):
+        raise ValueError(
+            "r_grid doit être entièrement fini."
+        )
+
+    if np.any(np.diff(r) < 0.0):
+        raise ValueError(
+            "r_grid doit être monotone croissante."
+        )
+
+    # Les zéros exactement échantillonnés sont prioritaires.
+    exact_zero_indices = np.flatnonzero(
+        np.isfinite(y) & (y == 0.0)
+    )
+
+    if exact_zero_indices.size:
+        index = int(exact_zero_indices[0])
+
+        return float(
+            r[index] - r_ref
+        )
+
+    # Rechercher uniquement les paires adjacentes finies.
+    valid_pairs = (
+        np.isfinite(y[:-1])
+        & np.isfinite(y[1:])
+    )
+
+    sign_change_indices = np.flatnonzero(
+        valid_pairs
+        & (
+            np.signbit(y[:-1])
+            != np.signbit(y[1:])
+        )
+    )
+
+    if sign_change_indices.size == 0:
+        return float("nan")
+
+    index = int(
+        sign_change_indices[0]
+    )
 
     r0 = float(r[index])
     r1 = float(r[index + 1])
+
     y0 = float(y[index])
     y1 = float(y[index + 1])
 
     denominator = y1 - y0
 
     if denominator == 0.0:
-        r_zero = 0.5 * (r0 + r1)
-    else:
-        fraction = -y0 / denominator
-        fraction = float(np.clip(fraction, 0.0, 1.0))
-        r_zero = r0 + fraction * (r1 - r0)
+        return float("nan")
 
-    return float(r_zero - r_ref)
+    fraction = -y0 / denominator
+
+    if not np.isfinite(fraction):
+        return float("nan")
+
+    fraction = float(
+        np.clip(fraction, 0.0, 1.0)
+    )
+
+    r_zero = (
+        r0
+        + fraction * (r1 - r0)
+    )
+
+    return float(
+        r_zero - r_ref
+    )
 
 
 # ============================================================================
@@ -1122,9 +1707,21 @@ def estimate_cauchy_divergence_slope(
 
     sur la portion terminale du profil.
 
-    L'ajustement est descriptif. Il ne démontre pas une loi
-    asymptotique universelle ni une divergence physique.
+    La pente est une estimation empirique dépendante :
+    - de la fenêtre retenue ;
+    - de la résolution ;
+    - du seuil q_floor ;
+    - du profil effectivement calculé.
+
+    Elle ne démontre pas une loi asymptotique universelle.
+
+    Le masque ne raccorde pas artificiellement les points non finis.
     """
+    if not isinstance(res, ScatteringResult):
+        raise TypeError(
+            "res doit être une instance de ScatteringResult."
+        )
+
     if res.eps_minus_grid is None:
         raise ValueError(
             "eps_minus_grid est requis pour estimer la pente."
@@ -1134,7 +1731,12 @@ def estimate_cauchy_divergence_slope(
         tail_fraction,
         "tail_fraction",
     )
-    q_floor = _finite_float(q_floor, "q_floor")
+
+    q_floor = _validate_nonnegative_float(
+        q_floor,
+        "q_floor",
+    )
+
     min_points = _validate_integer(
         min_points,
         "min_points",
@@ -1142,34 +1744,33 @@ def estimate_cauchy_divergence_slope(
     )
 
     if not (0.0 < tail_fraction <= 1.0):
-        raise ValueError("tail_fraction doit appartenir à ]0, 1].")
+        raise ValueError(
+            "tail_fraction doit appartenir à ]0, 1]."
+        )
 
-    if q_floor < 0.0:
-        raise ValueError("q_floor doit être positif ou nul.")
+    eps = _validate_profile(
+        res.eps_minus_grid,
+        "eps_minus_grid",
+    )
 
     if q_over_m2 is None:
         q_over_m2, _ = compute_conformal_factor_profile(res)
 
-    eps = np.asarray(
-        res.eps_minus_grid,
-        dtype=np.float64,
+    q = _validate_profile(
+        q_over_m2,
+        "q_over_m2",
+        expected_length=len(eps),
     )
 
-    qabs = np.abs(
-        np.asarray(q_over_m2, dtype=np.float64)
-    )
-
-    if eps.ndim != 1 or qabs.ndim != 1:
-        raise ValueError("Les profils doivent être unidimensionnels.")
-
-    if len(qabs) != len(eps):
-        raise ValueError(
-            "q_over_m2 et eps_minus_grid doivent avoir la même longueur."
-        )
+    qabs = np.abs(q)
 
     start = max(
         0,
-        int(np.floor((1.0 - tail_fraction) * len(eps))),
+        int(
+            np.floor(
+                (1.0 - tail_fraction) * len(eps)
+            )
+        ),
     )
 
     x = eps[start:]
@@ -1194,38 +1795,84 @@ def estimate_cauchy_divergence_slope(
     lx = np.log(x)
     ly = np.log(y)
 
+    if not (
+        np.all(np.isfinite(lx))
+        and np.all(np.isfinite(ly))
+    ):
+        raise FloatingPointError(
+            "Les logarithmes utilisés pour l'ajustement "
+            "contiennent des valeurs non finies."
+        )
+
     slope, intercept = np.polyfit(
         lx,
         ly,
         deg=1,
     )
 
-    y_fit = intercept + slope * lx
+    y_fit = (
+        intercept
+        + slope * lx
+    )
+
+    residuals = ly - y_fit
 
     ss_res = float(
-        np.sum((ly - y_fit)**2)
+        np.sum(residuals**2)
     )
 
     ss_tot = float(
-        np.sum((ly - np.mean(ly))**2)
+        np.sum(
+            (ly - np.mean(ly))**2
+        )
     )
 
-    r2 = (
-        1.0 - ss_res / ss_tot
-        if ss_tot > 0.0
-        else float("nan")
-    )
+    if ss_tot > 0.0:
+        r2 = float(
+            1.0 - ss_res / ss_tot
+        )
+    else:
+        r2 = float("nan")
+
+    if len(lx) > 2 and ss_res >= 0.0:
+        residual_variance = (
+            ss_res / (len(lx) - 2)
+        )
+
+        sxx = float(
+            np.sum(
+                (lx - np.mean(lx))**2
+            )
+        )
+
+        if sxx > 0.0:
+            slope_stderr = float(
+                np.sqrt(
+                    residual_variance / sxx
+                )
+            )
+        else:
+            slope_stderr = float("nan")
+    else:
+        slope_stderr = float("nan")
+
+    if not np.isfinite(slope):
+        raise FloatingPointError(
+            "La pente estimée n'est pas finie."
+        )
 
     return {
         "slope": float(slope),
         "intercept": float(intercept),
         "r2": float(r2),
+        "slope_stderr": float(slope_stderr),
         "n_points": float(len(x)),
         "eps_min": float(np.min(x)),
         "eps_max": float(np.max(x)),
         "q_min": float(np.min(y)),
         "q_max": float(np.max(y)),
         "tail_fraction": float(tail_fraction),
+        "q_floor": float(q_floor),
     }
 
 
@@ -1240,53 +1887,56 @@ def compute_bohmian_proper_time(
     """
     Calcule :
 
-        tau_tilde(r*) = integral sqrt(max(Omega², 0)) dr*
+        tau_tilde(r*) =
+            integral sqrt(max(Omega², 0)) dr*
 
     Les valeurs négatives de Omega² sont exclues de l'intégrande
-    par la partie positive. Ce choix est une convention de calcul
-    à interpréter séparément de la définition physique du modèle.
+    par la partie positive.
 
-    Les valeurs non finies ne sont pas remplacées : elles provoquent
-    une erreur afin d'éviter une intégrale incomplète présentée
-    comme un résultat valide.
+    Cette opération est une convention de calcul. Elle ne démontre
+    pas que cette prescription correspond à un temps propre physique.
+
+    Les valeurs non finies provoquent une erreur : aucune intégration
+    partielle n'est présentée comme un résultat complet.
     """
-    rs = np.asarray(
+    if not isinstance(res, ScatteringResult):
+        raise TypeError(
+            "res doit être une instance de ScatteringResult."
+        )
+
+    rs = _validate_profile(
         res.r_star_grid,
-        dtype=np.float64,
+        "r_star_grid",
     )
 
     if omega_sq is None:
         _, omega_sq = compute_conformal_factor_profile(res)
 
-    omega_sq = np.asarray(
+    omega_sq = _validate_profile(
         omega_sq,
-        dtype=np.float64,
+        "omega_sq",
+        expected_length=len(rs),
     )
 
-    if rs.ndim != 1 or omega_sq.ndim != 1:
-        raise ValueError("Les grilles doivent être unidimensionnelles.")
-
-    if len(rs) != len(omega_sq):
+    if len(rs) < 2:
         raise ValueError(
-            "r_star_grid et omega_sq doivent avoir la même longueur."
+            "Au moins deux points sont nécessaires."
         )
 
-    if len(rs) < 2:
-        raise ValueError("Au moins deux points sont nécessaires.")
-
     if not np.all(np.isfinite(rs)):
-        raise FloatingPointError("r_star_grid contient des valeurs non finies.")
+        raise FloatingPointError(
+            "r_star_grid contient des valeurs non finies."
+        )
 
     if not np.all(np.isfinite(omega_sq)):
         raise FloatingPointError(
             "omega_sq contient des valeurs non finies. "
-            "Le temps propre ne peut pas être intégré sans traitement "
-            "explicite des points invalides."
+            "L'intégrale complète ne peut pas être calculée."
         )
 
     if not np.all(np.diff(rs) > 0.0):
         raise ValueError(
-            "r_star_grid doit être strictement monotone croissante."
+            "r_star_grid doit être strictement croissante."
         )
 
     integrand = np.sqrt(
@@ -1299,12 +1949,22 @@ def compute_bohmian_proper_time(
         * np.diff(rs)
     )
 
+    if not np.all(np.isfinite(increments)):
+        raise FloatingPointError(
+            "Les incréments du temps propre ne sont pas finis."
+        )
+
     tau_cumulative = np.concatenate(
         (
-            np.asarray([0.0]),
+            np.asarray([0.0], dtype=np.float64),
             np.cumsum(increments),
         )
     )
+
+    if not np.all(np.isfinite(tau_cumulative)):
+        raise FloatingPointError(
+            "L'intégrale cumulative n'est pas finie."
+        )
 
     return (
         tau_cumulative,
@@ -1320,43 +1980,86 @@ def scattering_quality_report(
     res: ScatteringResult,
 ) -> Dict[str, Any]:
     """
-    Produit un dictionnaire de diagnostic logiciel.
+    Produit un rapport de diagnostic logiciel.
 
-    Les statuts ne constituent pas une validation physique.
+    Les statuts décrivent le calcul numérique. Ils ne constituent
+    pas une validation physique du modèle.
     """
+    if not isinstance(res, ScatteringResult):
+        raise TypeError(
+            "res doit être une instance de ScatteringResult."
+        )
+
+    def finite_or_none(value: Any) -> Optional[float]:
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+        return (
+            number
+            if np.isfinite(number)
+            else None
+        )
+
     return {
+        "module_version": MODULE_VERSION,
         "schema_version": RESULT_SCHEMA_VERSION,
+
         "solver_success": bool(res.solver_success),
-        "solver_message": res.solver_message,
+        "solver_message": str(res.solver_message),
         "solver_nfev": int(res.solver_nfev),
-        "asymptotic_basis": res.asymptotic_basis,
-        "projection_status": res.projection_status,
+
+        "asymptotic_basis": str(res.asymptotic_basis),
+        "projection_status": str(res.projection_status),
+
         "reflection_ratio_defined": bool(
             np.isfinite(res.reflection_ratio)
         ),
-        "reflection_ratio": (
-            float(res.reflection_ratio)
-            if np.isfinite(res.reflection_ratio)
-            else None
+        "reflection_ratio": finite_or_none(
+            res.reflection_ratio
         ),
-        "wronskian_drift": (
-            float(res.wronskian_drift)
-            if np.isfinite(res.wronskian_drift)
-            else None
+
+        "wronskian_drift_relative": finite_or_none(
+            res.wronskian_drift
         ),
-        "is_high_quality": bool(res.is_high_quality),
-        "inversion_residual_max": (
-            float(res.inversion_residual_max)
-            if np.isfinite(res.inversion_residual_max)
-            else None
+        "wronskian_drift_absolute": finite_or_none(
+            res.wronskian_absolute_drift
         ),
-        "finite_potential_fraction": (
-            float(res.finite_potential_fraction)
-            if np.isfinite(res.finite_potential_fraction)
-            else None
+        "wronskian_initial": finite_or_none(
+            res.wronskian_initial
         ),
-        "k_plus": float(res.k_plus),
-        "k_minus": float(res.k_minus),
+        "wronskian_final": finite_or_none(
+            res.wronskian_final
+        ),
+        "wronskian_relative_defined": bool(
+            res.wronskian_relative_defined
+        ),
+
+        "is_high_quality": bool(
+            res.is_high_quality
+        ),
+
+        "inversion_residual_max": finite_or_none(
+            res.inversion_residual_max
+        ),
+        "finite_potential_fraction": finite_or_none(
+            res.finite_potential_fraction
+        ),
+
+        "amplitude_in_abs": finite_or_none(
+            res.amplitude_in_abs
+        ),
+        "amplitude_out_abs": finite_or_none(
+            res.amplitude_out_abs
+        ),
+
+        "k_plus": finite_or_none(
+            res.k_plus
+        ),
+        "k_minus": finite_or_none(
+            res.k_minus
+        ),
     }
 
 
@@ -1364,36 +2067,203 @@ def save_scattering_diagnostics(
     res: ScatteringResult,
     path: str | Path,
 ) -> None:
-    """Écrit les diagnostics dans un fichier JSON."""
+    """
+    Écrit les diagnostics dans un fichier JSON.
+
+    L'écriture est effectuée dans un fichier temporaire du même
+    répertoire, puis déplacée atomiquement vers la destination.
+    """
+    if not isinstance(res, ScatteringResult):
+        raise TypeError(
+            "res doit être une instance de ScatteringResult."
+        )
+
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+
+    if path.name == "":
+        raise ValueError(
+            "Le chemin de sortie doit désigner un fichier."
+        )
+
+    path.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
 
     payload = {
         "diagnostics": scattering_quality_report(res),
+
         "parameters": {
             "M": float(res.params.M),
             "a": float(res.params.a),
-            "spin_ratio": float(res.params.a / res.params.M),
+            "spin_ratio": float(
+                res.params.a / res.params.M
+            ),
             "omega": float(res.omega),
             "l": int(res.l),
             "m": int(res.m),
             "mu": float(res.mu),
         },
+
         "grid": {
-            "number_of_points": int(len(res.r_star_grid)),
-            "r_star_min": float(res.r_star_grid[0]),
-            "r_star_max": float(res.r_star_grid[-1]),
+            "number_of_points": int(
+                len(res.r_star_grid)
+            ),
+            "r_star_min": float(
+                res.r_star_grid[0]
+            ),
+            "r_star_max": float(
+                res.r_star_grid[-1]
+            ),
+            "r_min": float(
+                np.min(res.r_grid)
+            ),
+            "r_max": float(
+                np.max(res.r_grid)
+            ),
+        },
+
+        "physical_interpretation": {
+            "reflection_ratio_is_amplitude_ratio": True,
+            "affine_coefficients_are_scattering_amplitudes": False,
+            "numerical_quality_is_physical_validation": False,
         },
     }
 
-    with path.open("w", encoding="utf-8") as handle:
-        json.dump(
-            payload,
-            handle,
-            indent=2,
-            ensure_ascii=False,
-            allow_nan=False,
+    fd = None
+    temporary_path = None
+
+    try:
+        fd, temporary_name = tempfile.mkstemp(
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            dir=str(path.parent),
+            text=True,
         )
+
+        temporary_path = Path(temporary_name)
+
+        with os.fdopen(
+            fd,
+            "w",
+            encoding="utf-8",
+        ) as handle:
+            fd = None
+
+            json.dump(
+                payload,
+                handle,
+                indent=2,
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+
+        os.replace(
+            temporary_path,
+            path,
+        )
+
+    except Exception:
+        if fd is not None:
+            os.close(fd)
+
+        if (
+            temporary_path is not None
+            and temporary_path.exists()
+        ):
+            temporary_path.unlink()
+
+        raise
+
+
+# ============================================================================
+# DIAGNOSTICS COMPLÉMENTAIRES DES PROFILS
+# ============================================================================
+
+def profile_quality_report(
+    res: ScatteringResult,
+    q_over_m2: Optional[np.ndarray] = None,
+    omega_sq: Optional[np.ndarray] = None,
+) -> Dict[str, Any]:
+    """
+    Résume la qualité numérique des profils conformes.
+
+    Cette fonction ne modifie pas les tableaux fournis.
+    """
+    if q_over_m2 is None or omega_sq is None:
+        computed_q, computed_omega = (
+            compute_conformal_factor_profile(res)
+        )
+
+        if q_over_m2 is None:
+            q_over_m2 = computed_q
+
+        if omega_sq is None:
+            omega_sq = computed_omega
+
+    q = _validate_profile(
+        q_over_m2,
+        "q_over_m2",
+        expected_length=len(res.r_star_grid),
+    )
+
+    omega = _validate_profile(
+        omega_sq,
+        "omega_sq",
+        expected_length=len(res.r_star_grid),
+    )
+
+    finite_q = np.isfinite(q)
+    finite_omega = np.isfinite(omega)
+
+    q_values = q[finite_q]
+    omega_values = omega[finite_omega]
+
+    negative_omega_count = int(
+        np.count_nonzero(
+            omega[finite_omega] < 0.0
+        )
+    )
+
+    return {
+        "number_of_points": int(len(q)),
+        "finite_q_count": int(np.count_nonzero(finite_q)),
+        "finite_omega_count": int(
+            np.count_nonzero(finite_omega)
+        ),
+        "finite_q_fraction": float(np.mean(finite_q)),
+        "finite_omega_fraction": float(
+            np.mean(finite_omega)
+        ),
+        "negative_omega_count": negative_omega_count,
+        "sign_changes_omega": int(
+            count_sign_changes(omega)
+        ),
+        "q_min": (
+            float(np.min(q_values))
+            if q_values.size
+            else None
+        ),
+        "q_max": (
+            float(np.max(q_values))
+            if q_values.size
+            else None
+        ),
+        "omega_sq_min": (
+            float(np.min(omega_values))
+            if omega_values.size
+            else None
+        ),
+        "omega_sq_max": (
+            float(np.max(omega_values))
+            if omega_values.size
+            else None
+        ),
+    }
 
 
 # ============================================================================
@@ -1489,7 +2359,7 @@ def parse_args() -> argparse.Namespace:
         "--theta",
         type=float,
         default=np.pi / 4.0,
-        help="Angle polaire theta.",
+        help="Angle polaire theta en radians.",
     )
 
     parser.add_argument(
@@ -1519,6 +2389,12 @@ def parse_args() -> argparse.Namespace:
         help="Chemin facultatif du rapport JSON.",
     )
 
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {MODULE_VERSION}",
+    )
+
     return parser.parse_args()
 
 
@@ -1526,142 +2402,335 @@ def parse_args() -> argparse.Namespace:
 # EXÉCUTION CLI
 # ============================================================================
 
-def main() -> None:
+def main() -> int:
     args = parse_args()
 
-    params = KerrParameters(
-        M=args.M,
-        a=args.a,
-    )
-
-    result = integrate_carter_radial(
-        params=params,
-        omega=args.omega,
-        l=args.l,
-        m=args.m,
-        mu=args.mu,
-        r_star_min=args.r_star_min,
-        r_star_max=args.r_star_max,
-        num_points=args.num_points,
-        rtol=args.rtol,
-        atol=args.atol,
-    )
-
-    q_over_m2, omega_sq = compute_conformal_factor_profile(
-        result,
-        theta=args.theta,
-        hbar_over_m=args.hbar_over_m,
-        include_angular_term=args.include_angular_term,
-    )
-
-    finite_q = q_over_m2[np.isfinite(q_over_m2)]
-    finite_omega = omega_sq[np.isfinite(omega_sq)]
-
-    if finite_q.size == 0 or finite_omega.size == 0:
-        raise FloatingPointError(
-            "Aucune valeur finie dans les profils conformes."
+    try:
+        params = KerrParameters(
+            M=args.M,
+            a=args.a,
         )
 
-    slope_data: Optional[Dict[str, float]]
+        result = integrate_carter_radial(
+            params=params,
+            omega=args.omega,
+            l=args.l,
+            m=args.m,
+            mu=args.mu,
+            r_star_min=args.r_star_min,
+            r_star_max=args.r_star_max,
+            num_points=args.num_points,
+            rtol=args.rtol,
+            atol=args.atol,
+        )
 
-    try:
-        slope_data = estimate_cauchy_divergence_slope(
+        q_over_m2, omega_sq = (
+            compute_conformal_factor_profile(
+                result,
+                theta=args.theta,
+                hbar_over_m=args.hbar_over_m,
+                include_angular_term=args.include_angular_term,
+            )
+        )
+
+        finite_q = q_over_m2[
+            np.isfinite(q_over_m2)
+        ]
+
+        finite_omega = omega_sq[
+            np.isfinite(omega_sq)
+        ]
+
+        if finite_q.size == 0 or finite_omega.size == 0:
+            raise FloatingPointError(
+                "Aucune valeur finie dans les profils conformes."
+            )
+
+        # --------------------------------------------------------------
+        # Ajustement Cauchy.
+        # --------------------------------------------------------------
+
+        slope_data: Optional[Dict[str, float]]
+
+        try:
+            slope_data = estimate_cauchy_divergence_slope(
+                result,
+                q_over_m2=q_over_m2,
+                tail_fraction=args.tail_fraction,
+            )
+
+            slope_error = ""
+
+        except ValueError as exc:
+            slope_data = None
+            slope_error = str(exc)
+
+        # --------------------------------------------------------------
+        # Temps propre effectif.
+        # --------------------------------------------------------------
+
+        tau_total: float
+
+        if np.all(np.isfinite(omega_sq)):
+            _, tau_total = compute_bohmian_proper_time(
+                result,
+                omega_sq=omega_sq,
+            )
+        else:
+            tau_total = float("nan")
+
+        # --------------------------------------------------------------
+        # Rapports de qualité.
+        # --------------------------------------------------------------
+
+        profile_report = profile_quality_report(
             result,
             q_over_m2=q_over_m2,
-            tail_fraction=args.tail_fraction,
-        )
-    except ValueError as exc:
-        slope_data = None
-        slope_error = str(exc)
-    else:
-        slope_error = ""
-
-    if np.all(np.isfinite(omega_sq)):
-        _, tau_total = compute_bohmian_proper_time(
-            result,
             omega_sq=omega_sq,
         )
-    else:
-        tau_total = float("nan")
 
-    print("=" * 78)
-    print("KERR RADIAL — BOHMIAN CONFORMAL DIAGNOSTICS")
-    print("=" * 78)
+        # --------------------------------------------------------------
+        # Affichage.
+        # --------------------------------------------------------------
 
-    print(result.summary())
-
-    print("-" * 78)
-    print(f"Masse M                   : {params.M:.10g}")
-    print(f"Spin a                    : {params.a:.10g}")
-    print(f"Rapport a/M               : {params.a / params.M:.10g}")
-    print(f"Horizon externe r_+       : {params.r_plus:.12g}")
-    print(f"Horizon interne r_-       : {params.r_minus:.12g}")
-    print(f"Écart entre horizons      : {params.horizon_gap:.12g}")
-    print(f"kappa_+                   : {params.kappa_plus:.8e}")
-    print(f"|kappa_-|                 : {params.kappa_minus:.8e}")
-    print(f"Omega_H^+                 : {params.omega_H_plus:.12g}")
-    print(f"Omega_H^-                 : {params.omega_H_minus:.12g}")
-
-    print("-" * 78)
-    print(f"Points radiaux             : {len(result.r_star_grid)}")
-    print(f"Évaluations RHS            : {result.solver_nfev}")
-    print(f"Dérive Wronskien           : {result.wronskian_drift:.8e}")
-    print(f"Résidu maximal inversion   : {result.inversion_residual_max:.8e}")
-    print(f"Fraction potentiel fini    : {result.finite_potential_fraction:.8f}")
-    print(f"Qualité numérique interne  : {result.is_high_quality}")
-    print(f"Base asymptotique          : {result.asymptotic_basis}")
-    print(f"Statut projection          : {result.projection_status}")
-
-    print("-" * 78)
-    print(
-        "Plage Q/m²                 : "
-        f"[{np.min(finite_q):+.8e}, {np.max(finite_q):+.8e}]"
-    )
-    print(
-        "Plage Omega²               : "
-        f"[{np.min(finite_omega):+.8e}, {np.max(finite_omega):+.8e}]"
-    )
-
-    print(
-        f"Changements de signe Omega²: "
-        f"{count_sign_changes(omega_sq)}"
-    )
-
-    if slope_data is not None:
-        print(f"Pente Cauchy p              : {slope_data['slope']:+.8f}")
-        print(f"R² ajustement               : {slope_data['r2']:.8f}")
+        print("=" * 82)
         print(
-            "Fenêtre eps_- ajustée      : "
-            f"[{slope_data['eps_min']:.8e}, {slope_data['eps_max']:.8e}]"
+            f"KERR RADIAL — BOHMIAN CONFORMAL DIAGNOSTICS "
+            f"v{MODULE_VERSION}"
         )
-        print(f"Points ajustement           : {int(slope_data['n_points'])}")
-    else:
-        print("Pente Cauchy p              : NON ÉVALUÉE")
-        print(f"Motif                       : {slope_error}")
+        print("=" * 82)
 
-    print(f"Temps propre effectif       : {tau_total:.12e}")
-    print(f"eps_- terminal              : {result.eps_minus_grid[-1]:.8e}")
-    print(f"eps_+ initial               : {result.eps_plus_grid[0]:.8e}")
+        print(result.summary())
 
-    print("=" * 78)
+        print("-" * 82)
 
-    if args.diagnostics_json:
-        save_scattering_diagnostics(
-            result,
-            args.diagnostics_json,
-        )
+        print(f"Masse M                    : {params.M:.10g}")
+        print(f"Spin a                     : {params.a:.10g}")
         print(
-            "Rapport JSON sauvegardé : "
-            f"{Path(args.diagnostics_json).resolve()}"
+            f"Rapport a/M                : "
+            f"{params.a / params.M:.10g}"
         )
 
-    print()
-    print(
-        "NOTE : les diagnostics numériques ne constituent pas une "
-        "validation physique du modèle radial ou de l'interprétation "
-        "bohmienne."
-    )
+        print(
+            f"Horizon externe r_+        : "
+            f"{params.r_plus:.12g}"
+        )
+
+        print(
+            f"Horizon interne r_-        : "
+            f"{params.r_minus:.12g}"
+        )
+
+        print(
+            f"Écart entre horizons       : "
+            f"{params.horizon_gap:.12g}"
+        )
+
+        print(
+            f"kappa_+                    : "
+            f"{params.kappa_plus:.8e}"
+        )
+
+        print(
+            f"|kappa_-|                  : "
+            f"{params.kappa_minus:.8e}"
+        )
+
+        print(
+            f"Omega_H^+                  : "
+            f"{params.omega_H_plus:.12g}"
+        )
+
+        print(
+            f"Omega_H^-                  : "
+            f"{params.omega_H_minus:.12g}"
+        )
+
+        print("-" * 82)
+
+        print(
+            f"Points radiaux             : "
+            f"{len(result.r_star_grid)}"
+        )
+
+        print(
+            f"Évaluations RHS             : "
+            f"{result.solver_nfev}"
+        )
+
+        print(
+            f"Dérive Wronskien relative   : "
+            f"{result.wronskian_drift:.8e}"
+        )
+
+        print(
+            f"Dérive Wronskien absolue   : "
+            f"{result.wronskian_absolute_drift:.8e}"
+        )
+
+        print(
+            f"Wronskien initial           : "
+            f"{result.wronskian_initial:.8e}"
+        )
+
+        print(
+            f"Wronskien final             : "
+            f"{result.wronskian_final:.8e}"
+        )
+
+        print(
+            f"Résidu max. inversion       : "
+            f"{result.inversion_residual_max:.8e}"
+        )
+
+        print(
+            f"Fraction potentiel fini     : "
+            f"{result.finite_potential_fraction:.8f}"
+        )
+
+        print(
+            f"Qualité numérique interne   : "
+            f"{result.is_high_quality}"
+        )
+
+        print(
+            f"Base asymptotique           : "
+            f"{result.asymptotic_basis}"
+        )
+
+        print(
+            f"Statut projection            : "
+            f"{result.projection_status}"
+        )
+
+        print("-" * 82)
+
+        print(
+            "Plage Q/m²                  : "
+            f"[{np.min(finite_q):+.8e}, "
+            f"{np.max(finite_q):+.8e}]"
+        )
+
+        print(
+            "Plage Omega²                : "
+            f"[{np.min(finite_omega):+.8e}, "
+            f"{np.max(finite_omega):+.8e}]"
+        )
+
+        print(
+            f"Changements de signe Omega² : "
+            f"{count_sign_changes(omega_sq)}"
+        )
+
+        print(
+            f"Points Omega² négatifs      : "
+            f"{profile_report['negative_omega_count']}"
+        )
+
+        print(
+            f"Fraction Q/m² finie         : "
+            f"{profile_report['finite_q_fraction']:.6f}"
+        )
+
+        print(
+            f"Fraction Omega² finie       : "
+            f"{profile_report['finite_omega_fraction']:.6f}"
+        )
+
+        print("-" * 82)
+
+        if slope_data is not None:
+            print(
+                f"Pente Cauchy p              : "
+                f"{slope_data['slope']:+.8f}"
+            )
+
+            print(
+                f"Erreur standard pente       : "
+                f"{slope_data['slope_stderr']:.8e}"
+            )
+
+            print(
+                f"R² ajustement                : "
+                f"{slope_data['r2']:.8f}"
+            )
+
+            print(
+                "Fenêtre eps_- ajustée       : "
+                f"[{slope_data['eps_min']:.8e}, "
+                f"{slope_data['eps_max']:.8e}]"
+            )
+
+            print(
+                f"Points ajustement            : "
+                f"{int(slope_data['n_points'])}"
+            )
+
+        else:
+            print(
+                "Pente Cauchy p              : NON ÉVALUÉE"
+            )
+
+            print(
+                f"Motif                       : {slope_error}"
+            )
+
+        print(
+            f"Temps propre effectif        : "
+            f"{tau_total:.12e}"
+        )
+
+        print(
+            f"eps_- terminal               : "
+            f"{result.eps_minus_grid[-1]:.8e}"
+        )
+
+        print(
+            f"eps_+ initial                : "
+            f"{result.eps_plus_grid[0]:.8e}"
+        )
+
+        print("=" * 82)
+
+        # --------------------------------------------------------------
+        # Export JSON.
+        # --------------------------------------------------------------
+
+        if args.diagnostics_json:
+            save_scattering_diagnostics(
+                result,
+                args.diagnostics_json,
+            )
+
+            print(
+                "Rapport JSON sauvegardé : "
+                f"{Path(args.diagnostics_json).resolve()}"
+            )
+
+        print()
+        print(
+            "NOTE : les diagnostics numériques ne constituent pas "
+            "une validation physique du modèle radial ou de "
+            "l'interprétation bohmienne."
+        )
+
+        return 0
+
+    except (
+        TypeError,
+        ValueError,
+        ArithmeticError,
+        FloatingPointError,
+        RuntimeError,
+        OSError,
+    ) as exc:
+        print(
+            f"ERREUR : {exc}",
+            file=sys.stderr,
+        )
+
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
