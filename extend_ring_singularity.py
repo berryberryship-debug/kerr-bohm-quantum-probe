@@ -10,6 +10,8 @@ IMPORTANT :
 - Ce fichier ne construit pas lui-même une trajectoire de Bohm.
 - r_end > 0 signifie approche de la singularité, pas traversée de r=0.
 - chi=0 correspond à la singularité centrale de Schwarzschild.
+- L'étude de convergence utilise trois résolutions : N, 2N et 4N
+  lorsque convergence_factor=2.
 """
 
 from dataclasses import dataclass, asdict
@@ -21,6 +23,8 @@ import json
 import math
 
 import numpy as np
+
+from convergence import convergence_study
 
 
 # =====================================================================
@@ -70,10 +74,16 @@ def validate_config(cfg: InteriorDomainConfig) -> None:
     if cfg.l_multipole < 0:
         raise ValueError("l_multipole doit être positif ou nul.")
 
-    if not (0.0 < cfg.r_singularity_cutoff):
+    if (
+        not math.isfinite(cfg.r_singularity_cutoff)
+        or cfg.r_singularity_cutoff <= 0.0
+    ):
         raise ValueError("r_singularity_cutoff doit être strictement positif.")
 
-    if not (0.0 < cfg.inner_horizon_offset):
+    if (
+        not math.isfinite(cfg.inner_horizon_offset)
+        or cfg.inner_horizon_offset <= 0.0
+    ):
         raise ValueError("inner_horizon_offset doit être strictement positif.")
 
     if cfg.base_resolution < 2:
@@ -110,27 +120,10 @@ def validate_config(cfg: InteriorDomainConfig) -> None:
 def _is_finite_number(value: Any) -> bool:
     if isinstance(value, (bool, np.bool_)):
         return False
-
     try:
         return math.isfinite(float(value))
     except (TypeError, ValueError, OverflowError):
         return False
-
-
-def _relative_difference(reference: Any, refined: Any) -> float:
-    """Différence relative symétrique entre référence et valeur raffinée."""
-
-    if not (_is_finite_number(reference) and _is_finite_number(refined)):
-        return float("nan")
-
-    ref = float(reference)
-    new = float(refined)
-    scale = max(abs(ref), abs(new))
-
-    if scale <= 1e-15:
-        return 0.0
-
-    return abs(new - ref) / scale
 
 
 def _json_safe(value: Any) -> Any:
@@ -178,6 +171,11 @@ def _validate_solver_result(
             f"{label} : observables manquantes : {', '.join(missing)}"
         )
 
+    if not isinstance(result["is_cauchy_regular"], (bool, np.bool_)):
+        raise TypeError(
+            f"{label} : is_cauchy_regular doit être un booléen."
+        )
+
 
 # =====================================================================
 # Invariants géométriques de Kerr
@@ -195,8 +193,8 @@ def compute_kerr_interior_invariants(
     if not math.isfinite(chi) or not (0.0 <= chi < 1.0):
         raise ValueError("chi doit appartenir à [0, 1[.")
 
-    if not math.isfinite(r):
-        raise ValueError("r doit être fini.")
+    if not math.isfinite(r) or r < 0.0:
+        raise ValueError("r doit être fini et positif ou nul.")
 
     if not math.isfinite(theta) or not (0.0 <= theta <= math.pi):
         raise ValueError("theta doit appartenir à [0, pi].")
@@ -258,8 +256,9 @@ def run_interior_quantum_extension(
     - la définition de la trajectoire ;
     - la définition de tau_eff_interior ;
     - le critère de régularité à l'horizon de Cauchy.
-    """
 
+    Cette fonction reste volontairement un adaptateur non implémenté.
+    """
     raise NotImplementedError(
         "Raccorder ici le solveur intérieur réel du modèle "
         "Kerr-Madelung-Bohm."
@@ -297,7 +296,6 @@ def _compute_radial_domain(
     sqrt_term = math.sqrt(cfg.mass**2 - (chi * cfg.mass)**2)
     r_plus = cfg.mass + sqrt_term
     r_minus = cfg.mass - sqrt_term
-
     r_start = r_minus - cfg.inner_horizon_offset
 
     if not (r_end < r_start < r_minus):
@@ -339,7 +337,7 @@ def evaluate_interior_point(
         abs_tol=1e-9,
     )
 
-    if chi == 0.0:
+    if math.isclose(chi, 0.0, abs_tol=1e-12):
         regime = "schwarzschild_central_singularity_approach"
     elif is_equatorial:
         regime = "kerr_ring_singularity_approach"
@@ -358,7 +356,8 @@ def evaluate_interior_point(
             "r_end": r_end,
             "domain_status": domain["domain_status"],
             "solver_status": "not_run_invalid_radial_interval",
-            "convergence_rel_err_tau": "not_computed",
+            "convergence_status": "not_run",
+            "resolutions_used": [],
         }
 
     inv = compute_kerr_interior_invariants(
@@ -368,51 +367,64 @@ def evaluate_interior_point(
         theta,
     )
 
-    res_nominal = solver_fn(
-        cfg,
-        chi,
-        theta,
-        r_start,
-        r_end,
+    resolutions = (
         cfg.base_resolution,
-    )
-
-    res_refined = solver_fn(
-        cfg,
-        chi,
-        theta,
-        r_start,
-        r_end,
         cfg.base_resolution * cfg.convergence_factor,
+        cfg.base_resolution * cfg.convergence_factor**2,
     )
 
-    _validate_solver_result(res_nominal, "solveur nominal")
-    _validate_solver_result(res_refined, "solveur raffiné")
+    results: List[Dict[str, Any]] = []
 
-    convergence: Dict[str, Any] = {}
+    for resolution in resolutions:
+        result = solver_fn(
+            cfg,
+            chi,
+            theta,
+            r_start,
+            r_end,
+            resolution,
+        )
+        _validate_solver_result(
+            result,
+            f"solveur résolution {resolution}",
+        )
+        results.append(result)
 
-    for key, refined_value in res_refined.items():
-        nominal_value = res_nominal.get(key)
-
-        if not (
-            _is_finite_number(nominal_value)
-            and _is_finite_number(refined_value)
-        ):
-            continue
-
-        if key == "is_cauchy_regular":
-            convergence[f"convergence_abs_err_{key}"] = abs(
-                float(refined_value) - float(nominal_value)
-            )
-        else:
-            convergence[f"convergence_rel_err_{key}"] = (
-                _relative_difference(nominal_value, refined_value)
-            )
-
-    tau_error = convergence.get(
-        "convergence_rel_err_tau_eff_interior",
-        "not_computed",
+    continuous_observables = (
+        "omega_conf_min",
+        "omega_conf_max",
+        "q_conf_asymptotic",
+        "tau_eff_interior",
+        "ds_eff_dsigma_exponent",
     )
+
+    convergence_report: Dict[str, Any] = {}
+
+    for key in continuous_observables:
+        study = convergence_study(
+            [result[key] for result in results],
+            refinement_ratio=float(cfg.convergence_factor),
+        )
+
+        for metric, value in study.items():
+            if metric == "values":
+                continue
+            convergence_report[f"convergence_{key}_{metric}"] = value
+
+    cauchy_values = [
+        bool(result["is_cauchy_regular"])
+        for result in results
+    ]
+    cauchy_stable = (
+        cauchy_values[0] == cauchy_values[1] == cauchy_values[2]
+    )
+
+    tau_status = convergence_report[
+        "convergence_tau_eff_interior_convergence_status"
+    ]
+    tau_relative_error = convergence_report[
+        "convergence_tau_eff_interior_fine_grid_relative_error_estimate"
+    ]
 
     return {
         "chi": chi,
@@ -428,9 +440,14 @@ def evaluate_interior_point(
         "sigma_at_cutoff": inv["sigma"],
         "delta_at_cutoff": inv["delta"],
         "kretschmann_at_cutoff": inv["kretschmann"],
-        **res_refined,
-        **convergence,
-        "convergence_rel_err_tau": tau_error,
+        **results[-1],
+        "resolutions_used": list(resolutions),
+        **convergence_report,
+        "is_cauchy_regular_values": cauchy_values,
+        "is_cauchy_regular_stable": cauchy_stable,
+        # Compatibilité avec le nom de champ utilisé dans la version précédente.
+        "convergence_rel_err_tau": tau_relative_error,
+        "convergence_status": tau_status,
     }
 
 
@@ -446,7 +463,6 @@ def export_interior_report(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     safe_records = [_json_safe(record) for record in records]
-
     csv_path = out_dir / "ring_singularity_extension.csv"
 
     if safe_records:
@@ -486,9 +502,9 @@ def export_interior_report(
                 "transformation."
             ),
             "radial_domain": (
-                "Pour chi > 0, l'intégration est demandée dans "
-                "r_end < r < r_-. Pour chi = 0, elle concerne "
-                "l'intérieur de l'horizon extérieur de Schwarzschild."
+                "Pour chi > 0, le domaine demandé est r_end < r < r_-. "
+                "Pour chi = 0, le domaine demandé est à l'intérieur de "
+                "l'horizon extérieur de Schwarzschild."
             ),
             "topological_distinction": (
                 "Pour chi > 0 et theta = pi/2, r tend vers la singularité "
@@ -496,6 +512,13 @@ def export_interior_report(
                 "équatorial, Sigma reste positive à r=0 si a != 0. "
                 "Le protocole s'arrête à r_end > 0 et ne démontre ni "
                 "traversée du disque ni continuation vers r < 0."
+            ),
+            "convergence": (
+                "Trois résolutions géométriquement raffinées sont "
+                "comparées. L'ordre observé et Richardson sont des "
+                "diagnostics numériques conditionnels à un régime "
+                "asymptotique ; ils ne constituent pas une validation "
+                "physique."
             ),
             "trajectory_limitation": (
                 "Le temps propre effectif n'a de signification physique "
@@ -511,6 +534,8 @@ def export_interior_report(
             "Rétroaction du potentiel quantique sur la géométrie.",
             "La régularité numérique locale ne démontre pas une "
             "régularité globale.",
+            "Trois résolutions ne suffisent pas à démontrer à elles "
+            "seules l'existence d'un régime asymptotique stable.",
         ],
         "results": safe_records,
     }
